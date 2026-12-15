@@ -1,0 +1,756 @@
+import Foundation
+
+public struct RunOptions: Sendable, Equatable {
+    public let mode: RunMode
+    public let maxSteps: Int
+    public let dryRun: Bool
+    /// 模型请求用户手动处理（登录/验证）后，等待画面变化的最长时间。
+    public let needUserWaitMs: Int
+    /// 等待用户处理期间两次截图检查的间隔。
+    public let needUserPollMs: Int
+
+    public init(
+        mode: RunMode = .auto,
+        maxSteps: Int = 40,
+        dryRun: Bool = false,
+        needUserWaitMs: Int = 60_000,
+        needUserPollMs: Int = 1_000
+    ) {
+        self.mode = mode
+        self.maxSteps = max(1, min(60, maxSteps))
+        self.dryRun = dryRun
+        self.needUserWaitMs = max(0, min(300_000, needUserWaitMs))
+        self.needUserPollMs = max(1, needUserPollMs)
+    }
+}
+
+public struct PlanPresentation: Sendable, Equatable {
+    public let step: Int
+    public let plan: ProposedPlan
+    public let review: PolicyReview
+
+    public init(step: Int, plan: ProposedPlan, review: PolicyReview) {
+        self.step = step
+        self.plan = plan
+        self.review = review
+    }
+
+    public var executableSummaries: [String] {
+        review.actions
+            .filter { $0.action != .done && !$0.action.isNeedUser }
+            .map { $0.action.displaySummary }
+    }
+
+    public var approvalSummaries: [String] {
+        review.actions
+            .filter { $0.action != .done && !$0.action.isNeedUser }
+            .map { $0.action.displaySummary }
+    }
+}
+
+public enum RunPhase: Sendable, Equatable {
+    case capturing(step: Int)
+    case planning(step: Int)
+    case awaitingApproval(step: Int)
+    case executing(step: Int, index: Int, total: Int)
+    case observingResult(step: Int)
+    /// 模型判断必须由人处理（登录/扫码/验证码等），正在等用户处理完（画面变化）后自动继续。
+    case waitingForUser(step: Int, reason: String)
+}
+
+public enum RunEvent: Sendable, Equatable {
+    case phase(RunPhase)
+    case plan(PlanPresentation)
+    case actionFinished(step: Int, index: Int, action: PlannedAction)
+    case finished(RunOutcome)
+}
+
+public struct ApprovalRequest: Sendable, Equatable {
+    public let runID: String
+    public let step: Int
+    public let presentation: PlanPresentation
+
+    public init(runID: String, step: Int, presentation: PlanPresentation) {
+        self.runID = runID
+        self.step = step
+        self.presentation = presentation
+    }
+}
+
+public enum ApprovalDecision: Sendable, Equatable {
+    case allowOnce
+    case deny
+}
+
+public protocol PlanApproving: Sendable {
+    func requestApproval(_ request: ApprovalRequest) async -> ApprovalDecision
+}
+
+/// 运行状态机：一次观察 → 一次计划 → 原生策略 → （确认）→ 串行执行 → 再观察。
+/// 所有状态迁移在 actor 内串行化；取消通过 epoch 立即生效，不依赖异步通知是否及时。
+public actor LoopEngine {
+    private let frameSource: any FrameProviding
+    private let executor: any ActionExecuting
+    private let policy: PolicyEngine
+    private let trace: any TraceSink
+    private let elementProvider: (any WindowElementProviding)?
+    private var epoch: UInt64 = 0
+
+    public init(
+        frameSource: any FrameProviding,
+        executor: any ActionExecuting,
+        policy: PolicyEngine = PolicyEngine(),
+        trace: any TraceSink = NullTraceSink(),
+        elementProvider: (any WindowElementProviding)? = nil
+    ) {
+        self.frameSource = frameSource
+        self.executor = executor
+        self.policy = policy
+        self.trace = trace
+        self.elementProvider = elementProvider
+    }
+
+    /// 让当前运行失效；下一次事件派发前会看到 epoch 变化并停止。
+    public func cancelCurrentRun() {
+        epoch &+= 1
+    }
+
+    public func run(
+        runID: String,
+        instruction: String,
+        profile: ModelProfile,
+        planner: Planner,
+        options: RunOptions,
+        approver: any PlanApproving,
+        priorContext: String = "",
+        onEvent: @escaping @Sendable (RunEvent) async -> Void
+    ) async -> RunOutcome {
+        epoch &+= 1
+        let runEpoch = epoch
+        let startedAt = Self.uptime()
+
+        let trimmedInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedInstruction.isEmpty else {
+            DiagnosticLog.warn("run", "拒绝空指令 run=\(runID.prefix(8))")
+            return await finish(
+                runID: runID,
+                status: .failed(message: SayDoError.emptyInstruction.localizedDescription),
+                profile: profile,
+                startedAt: startedAt,
+                steps: 0,
+                planCount: 0,
+                executedCount: 0,
+                onEvent: onEvent
+            )
+        }
+
+        await trace.append(TraceRecord(
+            runID: runID,
+            kind: .runStarted,
+            detail: "mode=\(options.mode.rawValue) model=\(profile.modelID) adapter=\(profile.adapter.rawValue) maxSteps=\(options.maxSteps) dryRun=\(options.dryRun)"
+        ))
+        DiagnosticLog.info(
+            "run",
+            "start run=\(runID.prefix(8)) mode=\(options.mode.rawValue) model=\(profile.modelID) adapter=\(profile.adapter.rawValue) maxSteps=\(options.maxSteps) dryRun=\(options.dryRun) instructionChars=\(trimmedInstruction.count)"
+        )
+
+        var steps = 0
+        var planCount = 0
+        var executedCount = 0
+        var history: [StepHistory] = []
+        /// 防重复/防原地打转：记录上一步执行前所用画面的指纹与计划签名，以及连续“画面未变化”的步数。
+        var lastExecutedFrameDigest: String?
+        var lastExecutedPlanSignature: String?
+        var unchangedStreak = 0
+        var samePlanStreak = 0
+        let maxUnchangedSteps = 2
+        let maxSamePlanStreak = 2
+        var needUserResumes = 0
+        let maxNeedUserResumes = 2
+        var consecutiveFailureSteps = 0
+        let maxConsecutiveFailureSteps = 3
+        // 动作执行后稍等界面稳定（对话框弹出/切换动画、应用切换）再采下一帧，避免截到过渡状态。
+        let postActionSettleNanos: UInt64 = 220_000_000
+
+        runLoop: while steps < options.maxSteps {
+            guard isActive(runEpoch) else {
+                return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+            }
+
+            let step = steps + 1
+            steps = step
+
+            // 1. 观察
+            await onEvent(.phase(.capturing(step: step)))
+            let captureStarted = Self.uptime()
+            let frame: FrameSnapshot
+            do {
+                frame = try await frameSource.capture()
+            } catch {
+                DiagnosticLog.error("capture", "step=\(step) 采屏失败：\(Self.userMessage(for: error))")
+                if !isActive(runEpoch) || Self.isCancellation(error) {
+                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                }
+                return await finish(
+                    runID: runID,
+                    status: .failed(message: Self.userMessage(for: error)),
+                    profile: profile,
+                    startedAt: startedAt,
+                    steps: steps,
+                    planCount: planCount,
+                    executedCount: executedCount,
+                    onEvent: onEvent
+                )
+            }
+            guard isActive(runEpoch) else {
+                return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+            }
+            let frameDigest = FrameFingerprint.digest(of: frame.imageData)
+            let captureDuration = Self.milliseconds(since: captureStarted)
+            await trace.append(TraceRecord(
+                runID: runID,
+                kind: .phase,
+                step: step,
+                detail: "capture digest=\(frameDigest)",
+                durationMs: captureDuration
+            ))
+            let screenUnchanged: Bool
+            if let previousDigest = lastExecutedFrameDigest {
+                screenUnchanged = previousDigest == frameDigest
+                if screenUnchanged {
+                    unchangedStreak += 1
+                } else {
+                    unchangedStreak = 0
+                }
+            } else {
+                screenUnchanged = false
+            }
+            DiagnosticLog.info(
+                "capture",
+                "step=\(step) seq=\(frame.sequence) display=\(frame.geometry.displayID) \(Int(frame.geometry.width))x\(Int(frame.geometry.height))pt image=\(frame.pixelWidth)x\(frame.pixelHeight) jpeg=\(frame.byteCount)B digest=\(frameDigest) elapsed=\(captureDuration)ms unchangedStreak=\(unchangedStreak)"
+            )
+
+            // 2. 规划
+            let planStarted = Self.uptime()
+            await onEvent(.phase(.planning(step: step)))
+            // 读取当前前台窗口的可交互元素（精确坐标），作为模型定位输入框/按钮的依据，避免靠截图估坐标点偏。
+            let windowElements: [AXElementSummary]
+            if let elementProvider {
+                windowElements = await elementProvider.elements(using: frame.geometry)
+                DiagnosticLog.debug("capture", "step=\(step) windowElements=\(windowElements.count)")
+            } else {
+                windowElements = []
+            }
+            let plannerResult: PlannerResult
+            do {
+                plannerResult = try await planner.plan(
+                    instruction: trimmedInstruction,
+                    frame: frame,
+                    history: history,
+                    profile: profile,
+                    windowElements: windowElements,
+                    priorContext: priorContext
+                )
+            } catch {
+                DiagnosticLog.error("plan", "step=\(step) 规划失败：\(Self.userMessage(for: error))")
+                if !isActive(runEpoch) || Self.isCancellation(error) {
+                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                }
+                return await finish(
+                    runID: runID,
+                    status: .failed(message: Self.userMessage(for: error)),
+                    profile: profile,
+                    startedAt: startedAt,
+                    steps: steps,
+                    planCount: planCount,
+                    executedCount: executedCount,
+                    onEvent: onEvent
+                )
+            }
+            guard isActive(runEpoch) else {
+                return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+            }
+            await trace.append(TraceRecord(
+                runID: runID,
+                kind: .phase,
+                step: step,
+                detail: "plan",
+                durationMs: Self.milliseconds(since: planStarted)
+            ))
+            planCount += 1
+
+            // 3. 原生策略
+            let plan = plannerResult.plan
+            let executableActions = plan.executableActions
+            let planSignature = executableActions.map { $0.displaySummary }.joined(separator: " | ")
+            let review = policy.review(plan: plan, instruction: trimmedInstruction, requestedMode: options.mode)
+            let presentation = PlanPresentation(step: step, plan: plan, review: review)
+            await trace.append(TraceRecord(
+                runID: runID,
+                kind: .plan,
+                step: step,
+                detail: "actions=\(executableActions.count) risk=\(review.maxRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) downgraded=\(review.effectiveMode != options.mode) tokens=\(plannerResult.usage?.totalTokens ?? 0) plan=[\(planSignature)]",
+                durationMs: Self.rounded(plannerResult.modelLatencyMs)
+            ))
+            DiagnosticLog.info(
+                "plan",
+                "step=\(step) latency=\(Self.rounded(plannerResult.modelLatencyMs))ms tokens=\(plannerResult.usage?.totalTokens ?? 0) done=\(plan.isDone) risk=\(review.maxRisk.rawValue) declaredRisk=\(plan.risk.rawValue) taskRisk=\(review.taskRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) actions=[\(planSignature)] note=\"\(Self.logSafe(plan.note))\" summary=\"\(Self.logSafe(plan.summary ?? ""))\""
+            )
+            await onEvent(.plan(presentation))
+
+            guard review.isAllowed else {
+                return await finish(
+                    runID: runID,
+                    status: .blocked(reason: "策略拦截：\(review.blockMessage)"),
+                    profile: profile,
+                    startedAt: startedAt,
+                    steps: steps,
+                    planCount: planCount,
+                    executedCount: executedCount,
+                    onEvent: onEvent
+                )
+            }
+
+            if review.effectiveMode == .annotate {
+                return await finish(
+                    runID: runID,
+                    status: .annotated,
+                    profile: profile,
+                    startedAt: startedAt,
+                    steps: steps,
+                    planCount: planCount,
+                    executedCount: executedCount,
+                    onEvent: onEvent
+                )
+            }
+
+            // 模型判断当前画面必须由人处理（登录、扫码、验证码、授权弹窗）：
+            // 不把任务当成完成，也不直接失败停掉；先提示用户手动处理，轮询画面等用户处理完（画面变化）后自动继续。
+            if let reason = plan.needUserReason {
+                if needUserResumes >= maxNeedUserResumes {
+                    DiagnosticLog.warn("loop", "step=\(step) 多次请求用户手动处理后仍未解除：\(Self.logSafe(reason))，停止并提示用户")
+                    return await finish(
+                        runID: runID,
+                        status: .needsUser(reason: reason),
+                        profile: profile,
+                        startedAt: startedAt,
+                        steps: steps,
+                        planCount: planCount,
+                        executedCount: executedCount,
+                        onEvent: onEvent
+                    )
+                }
+                needUserResumes += 1
+                await onEvent(.phase(.waitingForUser(step: step, reason: reason)))
+                DiagnosticLog.warn("loop", "step=\(step) 需要用户手动处理：\(Self.logSafe(reason))，等待画面变化后自动继续")
+                await trace.append(TraceRecord(
+                    runID: runID,
+                    kind: .phase,
+                    step: step,
+                    detail: "waitingForUser reason=\(Self.logSafe(reason, limit: 60))"
+                ))
+                let waitDeadline = Self.uptime() + Double(options.needUserWaitMs) / 1000.0
+                var resumed = false
+                while Self.uptime() < waitDeadline {
+                    try? await Task.sleep(nanoseconds: UInt64(options.needUserPollMs) * 1_000_000)
+                    if !isActive(runEpoch) || Self.cancellationRequested() {
+                        return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                    }
+                    guard let polled = try? await frameSource.capture() else { continue }
+                    let polledDigest = FrameFingerprint.digest(of: polled.imageData)
+                    if polledDigest != frameDigest {
+                        resumed = true
+                        break
+                    }
+                }
+                guard resumed else {
+                    DiagnosticLog.warn("loop", "step=\(step) 等待用户手动处理超时：\(Self.logSafe(reason))")
+                    return await finish(
+                        runID: runID,
+                        status: .needsUser(reason: reason),
+                        profile: profile,
+                        startedAt: startedAt,
+                        steps: steps,
+                        planCount: planCount,
+                        executedCount: executedCount,
+                        onEvent: onEvent
+                    )
+                }
+                DiagnosticLog.info("loop", "step=\(step) 画面已变化（用户可能已处理登录/验证），重新观察并继续任务")
+                history.append(StepHistory(step: step, actions: [
+                    "已等待用户手动处理：\(reason)（画面已变化，请重新观察当前画面继续任务；若仍被登录/验证弹窗或遮罩挡住，请先关闭弹窗，确需人工处理时再次输出 need_user）",
+                ]))
+                lastExecutedPlanSignature = nil
+                samePlanStreak = 0
+                unchangedStreak = 0
+                if !options.dryRun {
+                    try? await Task.sleep(nanoseconds: postActionSettleNanos)
+                }
+                await onEvent(.phase(.observingResult(step: step)))
+                continue runLoop
+            }
+
+            // 防止空转：不重复询问/执行相同的计划；画面连续无变化也会停止。
+            if !plan.isDone, !executableActions.isEmpty {
+                if let lastSignature = lastExecutedPlanSignature, planSignature == lastSignature {
+                    if screenUnchanged {
+                        DiagnosticLog.warn(
+                            "loop",
+                            "step=\(step) 画面 digest=\(frameDigest) 未变化且计划与上一步相同（\(planSignature)），停止避免重复确认"
+                        )
+                        return await finish(
+                            runID: runID,
+                            status: .failed(message: "屏幕画面没有变化，模型又给出了与上一步相同的计划（\(planSignature)），已停止以免空转。若目标应用卡在保存/打开对话框或没有响应，请先处理该窗口后重试；如果页面被登录/注册/验证弹窗挡住，请先关闭弹窗或手动登录后再试。"),
+                            profile: profile,
+                            startedAt: startedAt,
+                            steps: steps,
+                            planCount: planCount,
+                            executedCount: executedCount,
+                            onEvent: onEvent
+                        )
+                    }
+                    if samePlanStreak >= maxSamePlanStreak {
+                        DiagnosticLog.warn(
+                            "loop",
+                            "step=\(step) 计划与上一步相同（\(planSignature)）已连续执行 \(samePlanStreak) 次，停止避免反复确认；digest=\(frameDigest) 与上一步不同但画面可能只有细微变化"
+                        )
+                        return await finish(
+                            runID: runID,
+                            status: .failed(message: "模型已连续 \(samePlanStreak) 次给出相同的计划（\(planSignature)），但画面没有实质进展，已停止以免空转。常见原因是目标应用没有响应、卡在保存/打开对话框，或页面被登录/验证弹窗遮挡：请先关闭卡住的窗口或手动处理弹窗后重试，或打开诊断日志查看每步画面与焦点。"),
+                            profile: profile,
+                            startedAt: startedAt,
+                            steps: steps,
+                            planCount: planCount,
+                            executedCount: executedCount,
+                            onEvent: onEvent
+                        )
+                    }
+                }
+                if unchangedStreak >= maxUnchangedSteps {
+                    DiagnosticLog.warn(
+                        "loop",
+                        "step=\(step) 画面连续 \(unchangedStreak) 步未变化 digest=\(frameDigest)，停止避免空转"
+                    )
+                    return await finish(
+                        runID: runID,
+                        status: .failed(message: "连续 \(unchangedStreak) 步屏幕画面没有任何变化，任务没有进展，已停止以免空转。请检查目标应用是否无响应或卡在对话框，以及辅助功能权限是否正常。"),
+                        profile: profile,
+                        startedAt: startedAt,
+                        steps: steps,
+                        planCount: planCount,
+                        executedCount: executedCount,
+                        onEvent: onEvent
+                    )
+                }
+            }
+
+            // 4. 需要时请求用户确认（批准绑定当前计划与本次运行）
+            if review.requiresApproval {
+                await onEvent(.phase(.awaitingApproval(step: step)))
+                let approvalStarted = Self.uptime()
+                let request = ApprovalRequest(runID: runID, step: step, presentation: presentation)
+                DiagnosticLog.info("approval", "step=\(step) 等待用户确认 actions=[\(planSignature)]")
+                let decision = await approver.requestApproval(request)
+                let approvalDuration = Self.milliseconds(since: approvalStarted)
+                DiagnosticLog.info("approval", "step=\(step) decision=\(decision == .allowOnce ? "allowOnce" : "deny") waitMs=\(approvalDuration)")
+                await trace.append(TraceRecord(
+                    runID: runID,
+                    kind: .approval,
+                    step: step,
+                    detail: decision == .allowOnce ? "decision=allowOnce" : "decision=deny",
+                    durationMs: approvalDuration
+                ))
+                guard isActive(runEpoch) else {
+                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                }
+                guard decision == .allowOnce else {
+                    return await finish(
+                        runID: runID,
+                        status: .cancelled(reason: "你拒绝了这份计划，未执行任何操作。"),
+                        profile: profile,
+                        startedAt: startedAt,
+                        steps: steps,
+                        planCount: planCount,
+                        executedCount: executedCount,
+                        onEvent: onEvent
+                    )
+                }
+            }
+
+            // 5. 执行（串行；每个动作前再次确认 epoch）
+            let actions = executableActions
+            if actions.isEmpty {
+                return await finish(
+                    runID: runID,
+                    status: .completed(summary: plan.summary),
+                    profile: profile,
+                    startedAt: startedAt,
+                    steps: steps,
+                    planCount: planCount,
+                    executedCount: executedCount,
+                    onEvent: onEvent
+                )
+            }
+
+            var executedThisPlan: [PlannedAction] = []
+            for (offset, action) in actions.enumerated() {
+                guard isActive(runEpoch) else {
+                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                }
+
+                let index = offset + 1
+                await onEvent(.phase(.executing(step: step, index: index, total: actions.count)))
+                let actionStarted = Self.uptime()
+                do {
+                    try await executor.execute(action, using: frame, dryRun: options.dryRun)
+                } catch {
+                    let failureMessage = Self.userMessage(for: error)
+                    DiagnosticLog.error("act", "step=\(step) index=\(index)/\(actions.count) \(action.displaySummary) 失败：\(failureMessage)")
+                    if !isActive(runEpoch) || Self.isCancellation(error) {
+                        return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                    }
+                    await trace.append(TraceRecord(
+                        runID: runID,
+                        kind: .action,
+                        step: step,
+                        detail: "index=\(index) \(action.displaySummary) result=failed",
+                        durationMs: Self.milliseconds(since: actionStarted)
+                    ))
+                    // 权限缺失与未知错误需要停止；菜单项不存在/不可用、应用找不到、参数问题等可恢复错误
+                    // 作为观察反馈交给模型，让它下一步换方法继续，而不是把整轮任务直接判失败。
+                    guard Self.isRecoverableActionError(error) else {
+                        return await finish(
+                            runID: runID,
+                            status: .failed(message: "执行「\(action.displaySummary)」失败：\(failureMessage)"),
+                            profile: profile,
+                            startedAt: startedAt,
+                            steps: steps,
+                            planCount: planCount,
+                            executedCount: executedCount,
+                            onEvent: onEvent
+                        )
+                    }
+
+                    consecutiveFailureSteps += 1
+                    var recorded = executedThisPlan.map(\.displaySummary)
+                    recorded.append("失败(\(index)/\(actions.count))：\(action.displaySummary) — \(Self.logSafe(failureMessage, limit: 180))")
+                    history.append(StepHistory(step: step, actions: recorded))
+                    DiagnosticLog.warn(
+                        "loop",
+                        "step=\(step) 动作失败已作为反馈交给模型继续（连续失败步数=\(consecutiveFailureSteps)/\(maxConsecutiveFailureSteps)）：\(Self.logSafe(failureMessage, limit: 140))"
+                    )
+                    if consecutiveFailureSteps >= maxConsecutiveFailureSteps {
+                        return await finish(
+                            runID: runID,
+                            status: .failed(message: "连续 \(consecutiveFailureSteps) 步动作执行失败，最后错误：\(failureMessage)"),
+                            profile: profile,
+                            startedAt: startedAt,
+                            steps: steps,
+                            planCount: planCount,
+                            executedCount: executedCount,
+                            onEvent: onEvent
+                        )
+                    }
+                    // 失败的计划同样计入防空转：重复同一套失败计划不会无限重试。
+                    if lastExecutedPlanSignature == planSignature {
+                        samePlanStreak += 1
+                    } else {
+                        samePlanStreak = 1
+                    }
+                    lastExecutedFrameDigest = frameDigest
+                    lastExecutedPlanSignature = planSignature
+                    if !options.dryRun {
+                        try? await Task.sleep(nanoseconds: postActionSettleNanos)
+                    }
+                    await onEvent(.phase(.observingResult(step: step)))
+                    continue runLoop
+                }
+                guard isActive(runEpoch) else {
+                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                }
+
+                executedCount += 1
+                executedThisPlan.append(action)
+                let actionDuration = Self.milliseconds(since: actionStarted)
+                DiagnosticLog.info("act", "step=\(step) index=\(index)/\(actions.count) ok \(action.displaySummary) elapsed=\(actionDuration)ms")
+                await trace.append(TraceRecord(
+                    runID: runID,
+                    kind: .action,
+                    step: step,
+                    detail: "index=\(index) \(action.displaySummary) result=ok",
+                    durationMs: actionDuration
+                ))
+                await onEvent(.actionFinished(step: step, index: index, action: action))
+            }
+
+            consecutiveFailureSteps = 0
+            history.append(StepHistory(step: step, executed: executedThisPlan))
+
+            if plan.isDone {
+                return await finish(
+                    runID: runID,
+                    status: .completed(summary: plan.summary),
+                    profile: profile,
+                    startedAt: startedAt,
+                    steps: steps,
+                    planCount: planCount,
+                    executedCount: executedCount,
+                    onEvent: onEvent
+                )
+            }
+
+            // 下一步据此判断是否有进展：画面按“执行前那一帧”的指纹比较，计划按脱敏摘要比较。
+            if lastExecutedPlanSignature == planSignature {
+                samePlanStreak += 1
+            } else {
+                samePlanStreak = 1
+            }
+            lastExecutedFrameDigest = frameDigest
+            lastExecutedPlanSignature = planSignature
+            DiagnosticLog.debug("loop", "step=\(step) 已执行计划，samePlanStreak=\(samePlanStreak) unchangedStreak=\(unchangedStreak) digest=\(frameDigest)")
+            if !options.dryRun {
+                try? await Task.sleep(nanoseconds: postActionSettleNanos)
+            }
+            await onEvent(.phase(.observingResult(step: step)))
+        }
+
+        return await finish(
+            runID: runID,
+            status: .failed(message: SayDoError.stepLimitReached(options.maxSteps).localizedDescription),
+            profile: profile,
+            startedAt: startedAt,
+            steps: steps,
+            planCount: planCount,
+            executedCount: executedCount,
+            onEvent: onEvent
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func isActive(_ runEpoch: UInt64) -> Bool {
+        !Task.isCancelled && epoch == runEpoch
+    }
+
+    private func cancelled(
+        runID: String,
+        profile: ModelProfile,
+        startedAt: Double,
+        steps: Int,
+        planCount: Int,
+        executedCount: Int,
+        onEvent: @escaping @Sendable (RunEvent) async -> Void
+    ) async -> RunOutcome {
+        await finish(
+            runID: runID,
+            status: .cancelled(reason: "任务已停止，未再发送新的操作。"),
+            profile: profile,
+            startedAt: startedAt,
+            steps: steps,
+            planCount: planCount,
+            executedCount: executedCount,
+            onEvent: onEvent
+        )
+    }
+
+    private func finish(
+        runID: String,
+        status: RunStatus,
+        profile: ModelProfile,
+        startedAt: Double,
+        steps: Int,
+        planCount: Int,
+        executedCount: Int,
+        onEvent: @escaping @Sendable (RunEvent) async -> Void
+    ) async -> RunOutcome {
+        let elapsed = Self.milliseconds(since: startedAt)
+        let outcome = RunOutcome(
+            status: status,
+            steps: steps,
+            planCount: planCount,
+            executedActions: executedCount,
+            elapsedMs: elapsed,
+            modelID: profile.modelID
+        )
+        await trace.append(TraceRecord(
+            runID: runID,
+            kind: .runFinished,
+            detail: "status=\(Self.statusCode(status)) steps=\(steps) plans=\(planCount) actions=\(executedCount)",
+            durationMs: elapsed
+        ))
+        DiagnosticLog.info(
+            "run",
+            "finish run=\(runID.prefix(8)) status=\(Self.statusCode(status)) steps=\(steps) plans=\(planCount) actions=\(executedCount) elapsed=\(elapsed)ms detail=\"\(Self.logSafe(status.detail, limit: 200))\""
+        )
+        await onEvent(.finished(outcome))
+        return outcome
+    }
+
+    private static func statusCode(_ status: RunStatus) -> String {
+        switch status {
+        case .completed: return "completed"
+        case .annotated: return "annotated"
+        case .cancelled: return "cancelled"
+        case .blocked: return "blocked"
+        case .needsUser: return "needs_user"
+        case .failed: return "failed"
+        }
+    }
+
+    private static func cancellationRequested() -> Bool {
+        Task.isCancelled
+    }
+
+    /// 单步动作失败是否应反馈给模型并继续：权限/取消/未知错误不在此列，直接结束运行。
+    private static func isRecoverableActionError(_ error: Error) -> Bool {
+        guard let actionError = error as? ActionExecutionError else { return false }
+        switch actionError {
+        case .accessibilityPermissionRequired, .cancelled:
+            return false
+        case .invalidAction, .blockedKey, .eventCreationFailed, .appNotFound, .appLaunchFailed, .menuInvocationFailed, .typeTargetNotFocused:
+            return true
+        case .targetAppUnresponsive:
+            // 目标应用卡住/无响应时模型无法自行修复；立即停止并给出明确原因，避免继续空转或盲目点击。
+            return false
+        }
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let error = error as? SayDoError, error == .cancelled { return true }
+        if let error = error as? ModelClientError, error == .cancelled { return true }
+        if let error = error as? ActionExecutionError, error == .cancelled { return true }
+        return false
+    }
+
+    private static func userMessage(for error: Error) -> String {
+        if let localized = error as? LocalizedError,
+           let description = localized.errorDescription,
+           !description.isEmpty {
+            return description
+        }
+        return "发生未知错误（\(type(of: error))）。"
+    }
+
+    private static func uptime() -> Double {
+        ProcessInfo.processInfo.systemUptime
+    }
+
+    private static func milliseconds(since start: Double) -> Double {
+        rounded(max(0, (uptime() - start) * 1000))
+    }
+
+    private static func rounded(_ value: Double) -> Double {
+        (value * 10).rounded() / 10
+    }
+
+    /// 单行截断，避免把长文本/换行写进诊断日志。
+    private static func logSafe(_ text: String, limit: Int = 140) -> String {
+        let collapsed = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard collapsed.count > limit else { return collapsed }
+        return String(collapsed.prefix(limit)) + "…"
+    }
+}

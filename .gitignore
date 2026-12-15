@@ -1,0 +1,43 @@
+# macOS system files
+.DS_Store
+.AppleDouble
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# SwiftPM / Xcode build output
+.build/
+.swiftpm/
+dist/
+DerivedData/
+build/
+xcuserdata/
+*.xcuserstate
+*.xcresult
+*.xcarchive
+*.dSYM/
+
+# Local secrets / runtime state
+.env
+.env.*
+runs/
+*.log
+
+# Local editor / agent state
+.idea/
+.vscode/
+.history/
+*.swp
+*.swo
+*~
+.workbuddy/
+
+# Temporary files
+*.tmp
+*.bak
+*.orig
+*.miora
+
+# Internal planning notes (kept local, not published)
+docs/PLAN.md
