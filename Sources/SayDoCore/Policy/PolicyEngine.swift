@@ -213,8 +213,25 @@ public struct PolicyEngine: Sendable {
                 return block(index: index, action: action, risk: .l1, reason: "点击次数只能是 1 或 2")
             }
             var risk: RiskLevel = .l1
-            if let element = Self.nearestElement(x: x, y: y, in: elements),
+            if let element = ElementTargeting.nearestElement(x: x, y: y, in: elements),
                let floor = Self.elementRiskFloor(element) {
+                risk = max(risk, floor)
+            }
+            return allow(index: index, action: action, risk: risk)
+
+        case .tapElement(let id, _, let count):
+            guard id >= 1 else {
+                return block(index: index, action: action, risk: .l1, reason: "元素编号必须从 1 开始")
+            }
+            guard count == 1 || count == 2 else {
+                return block(index: index, action: action, risk: .l1, reason: "点击次数只能是 1 或 2")
+            }
+            guard elements.indices.contains(id - 1) else {
+                return block(index: index, action: action, risk: .l1, reason: "引用了不存在的元素 #\(id)（当前清单共 \(elements.count) 项）")
+            }
+            let element = elements[id - 1]
+            var risk: RiskLevel = .l1
+            if let floor = Self.elementRiskFloor(element) {
                 risk = max(risk, floor)
             }
             return allow(index: index, action: action, risk: risk)
@@ -290,22 +307,6 @@ public struct PolicyEngine: Sendable {
 
     // MARK: - Action-level safety floor
 
-    /// 点击坐标附近最近的可交互元素（归一化坐标，半径约 28/1000）。
-    private static func nearestElement(x: Double, y: Double, in elements: [AXElementSummary]) -> AXElementSummary? {
-        guard x.isFinite, y.isFinite else { return nil }
-        var best: (element: AXElementSummary, distance: Double)?
-        for element in elements {
-            let dx = Double(element.normalizedX) - x
-            let dy = Double(element.normalizedY) - y
-            let distance = (dx * dx + dy * dy).squareRoot()
-            guard distance <= 28 else { continue }
-            if best == nil || distance < best!.distance {
-                best = (element, distance)
-            }
-        }
-        return best?.element
-    }
-
     /// 控件自身的名称/文案，或它所在对话框的标题含危险语义时，返回不可被模型低报绕过的风险地板。
     private static func elementRiskFloor(_ element: AXElementSummary) -> RiskLevel? {
         let labelRisk = classifyTask(element.label)
@@ -377,6 +378,7 @@ public struct PolicyEngine: Sendable {
         }
         if combo.modifiers.contains(.command) {
             if keyName == "s" { return .l2 } // 保存/覆盖文件
+            if keyName == "w" { return .l2 } // 关闭窗口/标签页：可能丢失未保存内容或中断流程
             if keyName == "delete" && !combo.modifiers.contains(.shift) { return .l2 } // Finder 中移到废纸篓
         }
         return nil

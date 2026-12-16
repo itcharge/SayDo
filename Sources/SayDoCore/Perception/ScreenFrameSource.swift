@@ -52,17 +52,25 @@ public extension FrameProviding {
 
 /// 单帧采集：ScreenCaptureKit 截取“正在操作的显示器”
 /// （前台应用窗口所在屏优先，其次鼠标所在屏，最后主屏），排除 SayDo 自己的窗口，再按上限缩放并编码 JPEG。
-/// 连续采屏后续可由独立的帧邮箱实现替换，不改变本协议。
+/// 隐私模式开启时只保留目标应用自己的窗口，其他区域与密码框在编码前涂黑；找不到目标时整帧涂黑。
+/// 连续采屏由 `ScreenStreamSource` 的帧邮箱实现，两者共用这里的隐私遮罩与编码逻辑。
 public actor ScreenFrameSource: FrameProviding {
     private let maxSide: Int
     private let jpegQuality: Double
+    private var privateMode: Bool
     private var sequence: UInt64 = 0
     /// 最近变化过的画面（含沉降轮询帧），变化门控与诊断复用。
     private var ring = FrameRing(capacity: 8)
 
-    public init(maxSide: Int = 1440, jpegQuality: Double = 0.72) {
+    public init(maxSide: Int = 1440, jpegQuality: Double = 0.72, privateMode: Bool = false) {
         self.maxSide = max(256, min(4096, maxSide))
         self.jpegQuality = max(0.3, min(0.95, jpegQuality))
+        self.privateMode = privateMode
+    }
+
+    /// 运行时切换隐私模式：下一次采屏立即生效。
+    public func setPrivateMode(_ enabled: Bool) {
+        privateMode = enabled
     }
 
     public func capture() async throws -> FrameSnapshot {
@@ -113,7 +121,7 @@ public actor ScreenFrameSource: FrameProviding {
         configuration.scalesToFit = false
         configuration.preservesAspectRatio = true
 
-        let image: CGImage
+        var image: CGImage
         do {
             image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
         } catch {
@@ -124,6 +132,16 @@ public actor ScreenFrameSource: FrameProviding {
 
         guard image.width > 0, image.height > 0 else {
             throw FrameCaptureError.captureFailed("采集结果为空图")
+        }
+
+        if privateMode {
+            let redacted = Self.privacyRedacted(image, displayFrame: displayFrame)
+                ?? PrivacyMaskApplier.blackImage(width: image.width, height: image.height)
+            if let redacted {
+                image = redacted
+            } else {
+                throw FrameCaptureError.encodingFailed
+            }
         }
 
         let jpegData = try Self.encodeJPEG(image, quality: jpegQuality)
@@ -178,7 +196,24 @@ public actor ScreenFrameSource: FrameProviding {
         return .unchanged
     }
 
-    private static func encodeJPEG(_ image: CGImage, quality: Double) throws -> Data {
+    /// 隐私模式：以当前最前面的非 SayDo 应用为目标，把其他应用窗口与安全输入框涂黑。
+    static func privacyRedacted(_ image: CGImage, displayFrame: CGRect) -> CGImage? {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let info = ScreenPrivacyInspector.visibleWindows(excluding: ownPID)
+        let targetPID: pid_t? = info.frontmostPID.flatMap { $0 == ownPID ? nil : $0 }
+        let secureFields = targetPID.map { ScreenPrivacyInspector.secureTextFieldFrames(forPID: $0) } ?? []
+        let mask = PrivacyMaskCalculator.mask(
+            imageSize: CGSize(width: image.width, height: image.height),
+            displayFrame: displayFrame,
+            targetPID: targetPID,
+            windows: info.windows,
+            secureFieldFrames: secureFields,
+            ownPID: ownPID
+        )
+        return PrivacyMaskApplier.redact(image, mask: mask)
+    }
+
+    static func encodeJPEG(_ image: CGImage, quality: Double) throws -> Data {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
             data,
@@ -198,7 +233,7 @@ public actor ScreenFrameSource: FrameProviding {
         return data as Data
     }
 
-    private static func mapCaptureError(_ error: Error) -> FrameCaptureError {
+    static func mapCaptureError(_ error: Error) -> FrameCaptureError {
         let nsError = error as NSError
         if nsError.domain == SCStreamErrorDomain {
             switch nsError.code {

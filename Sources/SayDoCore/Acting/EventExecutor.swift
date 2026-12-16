@@ -74,6 +74,11 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
         case .done, .needUser:
             return
 
+        case .tapElement:
+            // 元素引用必须在规划阶段由 ElementTargeting 解析为坐标；执行器只接受已解析动作。
+            guard !dryRun else { return }
+            throw ActionExecutionError.invalidAction("元素引用未解析，无法执行")
+
         case .type(let text):
             guard !text.isEmpty else {
                 throw ActionExecutionError.invalidAction("输入文本为空")

@@ -12,6 +12,9 @@ public struct RunOptions: Sendable, Equatable {
     public let settleTimeoutMs: Int
     /// 动作后轮询画面变化的间隔。
     public let settlePollMs: Int
+    /// 本地快速路径：简单明确的单动作命令（点击某控件/打开应用/滚动/按键/输入）不调用模型，直接由本地规则生成计划。
+    /// 仍然完整经过原生策略与用户确认；不确定或有歧义时回退模型。
+    public let localFastPath: Bool
 
     public init(
         mode: RunMode = .auto,
@@ -20,7 +23,8 @@ public struct RunOptions: Sendable, Equatable {
         needUserWaitMs: Int = 60_000,
         needUserPollMs: Int = 1_000,
         settleTimeoutMs: Int = 800,
-        settlePollMs: Int = 100
+        settlePollMs: Int = 100,
+        localFastPath: Bool = true
     ) {
         self.mode = mode
         self.maxSteps = max(1, min(60, maxSteps))
@@ -29,6 +33,7 @@ public struct RunOptions: Sendable, Equatable {
         self.needUserPollMs = max(1, needUserPollMs)
         self.settleTimeoutMs = max(0, min(3_000, settleTimeoutMs))
         self.settlePollMs = max(10, min(1_000, settlePollMs))
+        self.localFastPath = localFastPath
     }
 }
 
@@ -118,6 +123,7 @@ public actor LoopEngine {
     private let trace: any TraceSink
     private let elementProvider: (any WindowElementProviding)?
     private let completionVerifier: (any CompletionVerifying)?
+    private let textRecognizer: (any FrameTextRecognizing)?
     private var epoch: UInt64 = 0
 
     public init(
@@ -126,7 +132,8 @@ public actor LoopEngine {
         policy: PolicyEngine = PolicyEngine(),
         trace: any TraceSink = NullTraceSink(),
         elementProvider: (any WindowElementProviding)? = nil,
-        completionVerifier: (any CompletionVerifying)? = nil
+        completionVerifier: (any CompletionVerifying)? = nil,
+        textRecognizer: (any FrameTextRecognizing)? = nil
     ) {
         self.frameSource = frameSource
         self.executor = executor
@@ -134,6 +141,7 @@ public actor LoopEngine {
         self.trace = trace
         self.elementProvider = elementProvider
         self.completionVerifier = completionVerifier
+        self.textRecognizer = textRecognizer
     }
 
     /// 让当前运行失效；下一次事件派发前会看到 epoch 变化并停止。
@@ -205,6 +213,8 @@ public actor LoopEngine {
         let maxUnchangedDoneRejections = 2
         /// 已因重复计划给过一次反馈的签名；同一签名再次重复就直接停止。
         var repeatFeedbackSignature: String?
+        /// 本地快速路径只在任务开头尝试一次：命中即代表用户指令就是这一步；未命中或失败后交给模型。
+        var localFastPathAvailable = options.localFastPath
 
         runLoop: while steps < options.maxSteps {
             guard isActive(runEpoch) else {
@@ -270,76 +280,153 @@ public actor LoopEngine {
                 "step=\(step) seq=\(frame.sequence) display=\(frame.geometry.displayID) \(Int(frame.geometry.width))x\(Int(frame.geometry.height))pt image=\(frame.pixelWidth)x\(frame.pixelHeight) jpeg=\(frame.byteCount)B digest=\(frameDigest) elapsed=\(captureDuration)ms unchangedStreak=\(unchangedStreak)"
             )
 
-            // 2. 规划
+            // 2. 规划（本地快速路径 → 模型）
             let planStarted = Self.uptime()
             await onEvent(.phase(.planning(step: step)))
             // 读取当前前台窗口的可交互元素（精确坐标），作为模型定位输入框/按钮的依据，避免靠截图估坐标点偏。
-            let windowElements: [AXElementSummary]
+            // AX 读不到（网页画布/Electron 自绘等）时用屏幕文字识别补出带坐标的标签清单。
+            var windowElements: [AXElementSummary]
             if let elementProvider {
                 windowElements = await elementProvider.elements(using: frame.geometry)
                 DiagnosticLog.debug("capture", "step=\(step) windowElements=\(windowElements.count)")
             } else {
                 windowElements = []
             }
-            let plannerResult: PlannerResult
-            /// 流式到达的动作在这里并行预跑安全门；完整计划仍由 PolicyEngine 复核后再决定是否执行。
-            let streamingGate = StreamingPolicyGate(
-                policy: policy,
-                instruction: trimmedInstruction,
-                windowElements: windowElements
-            )
-            do {
-                plannerResult = try await planner.plan(
-                    instruction: trimmedInstruction,
-                    frame: frame,
-                    history: history,
-                    profile: profile,
-                    windowElements: windowElements,
-                    priorContext: priorContext,
-                    onAction: { event in
-                        await streamingGate.submit(event)
-                    }
-                )
-            } catch {
-                DiagnosticLog.error("plan", "step=\(step) 规划失败：\(Self.userMessage(for: error))")
-                if !isActive(runEpoch) || Self.isCancellation(error) {
-                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+            if windowElements.isEmpty, let textRecognizer {
+                let recognized = await textRecognizer.recognize(in: frame)
+                if !recognized.isEmpty {
+                    windowElements = recognized
+                    DiagnosticLog.info("capture", "step=\(step) AX 清单为空，OCR 兜底生成 \(recognized.count) 项文字标签")
+                    await trace.append(TraceRecord(
+                        runID: runID,
+                        kind: .phase,
+                        step: step,
+                        detail: "ocr_fallback elements=\(recognized.count)"
+                    ))
                 }
-                return await finish(
-                    runID: runID,
-                    status: .failed(message: Self.userMessage(for: error)),
-                    profile: profile,
-                    startedAt: startedAt,
-                    steps: steps,
-                    planCount: planCount,
-                    executedCount: executedCount,
-                    onEvent: onEvent
-                )
             }
             guard isActive(runEpoch) else {
                 return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
             }
-            await trace.append(TraceRecord(
-                runID: runID,
-                kind: .phase,
-                step: step,
-                detail: "plan",
-                durationMs: Self.milliseconds(since: planStarted)
-            ))
-            planCount += 1
+
+            // 本地快速路径：简单明确的单动作指令（点击唯一控件/打开应用/滚动/按键/输入）直接生成计划，不调用模型；
+            // 仍完整经过原生策略与确认流程，任何歧义或失败都回退模型。
+            var localRoute: LocalRoute?
+            if localFastPathAvailable, history.isEmpty {
+                localFastPathAvailable = false
+                if let route = LocalCommandRouter.route(instruction: trimmedInstruction, windowElements: windowElements) {
+                    localRoute = route
+                    DiagnosticLog.info(
+                        "plan",
+                        "step=\(step) 本地快速路径命中 kind=\(route.kind.rawValue) actions=\(route.plan.actions.count)"
+                    )
+                }
+            }
+
+            var plan: ProposedPlan
+            var preassessed: [Int: ReviewedAction] = [:]
+            var streamedActionCount = 0
+            var planLatencyMs: Double = 0
+            var planTokens = 0
+            var streamMetricsSuffix = ""
+            var streamMetricsForLog: PlanStreamMetrics?
+            if let localRoute {
+                plan = localRoute.plan
+                planCount += 1
+                planLatencyMs = Self.milliseconds(since: planStarted)
+                await trace.append(TraceRecord(
+                    runID: runID,
+                    kind: .phase,
+                    step: step,
+                    detail: "plan_local",
+                    durationMs: planLatencyMs
+                ))
+            } else {
+                let plannerResult: PlannerResult
+                /// 流式到达的动作在这里并行预跑安全门；完整计划仍由 PolicyEngine 复核后再决定是否执行。
+                let streamingGate = StreamingPolicyGate(
+                    policy: policy,
+                    instruction: trimmedInstruction,
+                    windowElements: windowElements
+                )
+                do {
+                    plannerResult = try await planner.plan(
+                        instruction: trimmedInstruction,
+                        frame: frame,
+                        history: history,
+                        profile: profile,
+                        windowElements: windowElements,
+                        priorContext: priorContext,
+                        onAction: { event in
+                            await streamingGate.submit(event)
+                        }
+                    )
+                } catch {
+                    DiagnosticLog.error("plan", "step=\(step) 规划失败：\(Self.userMessage(for: error))")
+                    if !isActive(runEpoch) || Self.isCancellation(error) {
+                        return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                    }
+                    return await finish(
+                        runID: runID,
+                        status: .failed(message: Self.userMessage(for: error)),
+                        profile: profile,
+                        startedAt: startedAt,
+                        steps: steps,
+                        planCount: planCount,
+                        executedCount: executedCount,
+                        onEvent: onEvent
+                    )
+                }
+                guard isActive(runEpoch) else {
+                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                }
+                await trace.append(TraceRecord(
+                    runID: runID,
+                    kind: .phase,
+                    step: step,
+                    detail: "plan",
+                    durationMs: Self.milliseconds(since: planStarted)
+                ))
+                planCount += 1
+                plan = plannerResult.plan
+                preassessed = await streamingGate.collect()
+                streamedActionCount = await streamingGate.submittedCount()
+                if streamedActionCount > 0 {
+                    DiagnosticLog.debug(
+                        "plan",
+                        "step=\(step) 流式安全门预评估 actions=\(streamedActionCount) 命中缓存=\(preassessed.count)"
+                    )
+                }
+                planLatencyMs = plannerResult.modelLatencyMs
+                planTokens = plannerResult.usage?.totalTokens ?? 0
+                streamMetricsSuffix = plannerResult.streamMetrics.map { " stream_metrics[\($0.logFields)]" } ?? ""
+                streamMetricsForLog = plannerResult.streamMetrics
+            }
 
             // 3. 原生策略
-            let plan = plannerResult.plan
+            // 先把 `tap_element(#N)` 解析成当前清单里对应控件的精确坐标；引用不存在的编号不执行，反馈给模型重新规划。
+            var referencedElements: [Int: AXElementSummary] = [:]
+            switch ElementTargeting.resolve(plan: plan, windowElements: windowElements) {
+            case .resolved(let resolved, let references):
+                plan = resolved
+                referencedElements = references
+            case .rejected(let reason):
+                DiagnosticLog.warn("plan", "step=\(step) 元素引用无效：\(reason)，反馈给模型重新规划")
+                await trace.append(TraceRecord(
+                    runID: runID,
+                    kind: .phase,
+                    step: step,
+                    detail: "element_resolve_rejected"
+                ))
+                history.append(StepHistory(step: step, actions: [
+                    "\(reason)。请只引用本步元素清单里出现过的编号，或改用坐标点击。",
+                ]))
+                repeatFeedbackSignature = nil
+                await onEvent(.phase(.observingResult(step: step)))
+                continue runLoop
+            }
             let executableActions = plan.executableActions
             let planSignature = executableActions.map { $0.displaySummary }.joined(separator: " | ")
-            let preassessed = await streamingGate.collect()
-            let streamedActionCount = await streamingGate.submittedCount()
-            if streamedActionCount > 0 {
-                DiagnosticLog.debug(
-                    "plan",
-                    "step=\(step) 流式安全门预评估 actions=\(streamedActionCount) 命中缓存=\(preassessed.count)"
-                )
-            }
             let review = policy.review(
                 plan: plan,
                 instruction: trimmedInstruction,
@@ -348,19 +435,19 @@ public actor LoopEngine {
                 preassessed: preassessed
             )
             let presentation = PlanPresentation(step: step, plan: plan, review: review)
-            let streamMetricsSuffix = plannerResult.streamMetrics.map { " stream_metrics[\($0.logFields)]" } ?? ""
+            let planSource = localRoute == nil ? "model" : "local"
             await trace.append(TraceRecord(
                 runID: runID,
                 kind: .plan,
                 step: step,
-                detail: "actions=\(executableActions.count) risk=\(review.maxRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) downgraded=\(review.effectiveMode != options.mode) tokens=\(plannerResult.usage?.totalTokens ?? 0) plan=[\(planSignature)]\(streamMetricsSuffix)",
-                durationMs: Self.rounded(plannerResult.modelLatencyMs)
+                detail: "source=\(planSource) actions=\(executableActions.count) risk=\(review.maxRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) downgraded=\(review.effectiveMode != options.mode) tokens=\(planTokens) plan=[\(planSignature)]\(streamMetricsSuffix)",
+                durationMs: Self.rounded(planLatencyMs)
             ))
             DiagnosticLog.info(
                 "plan",
-                "step=\(step) latency=\(Self.rounded(plannerResult.modelLatencyMs))ms tokens=\(plannerResult.usage?.totalTokens ?? 0) done=\(plan.isDone) risk=\(review.maxRisk.rawValue) declaredRisk=\(plan.risk.rawValue) taskRisk=\(review.taskRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) actions=[\(planSignature)] note=\"\(Self.logSafe(plan.note))\" summary=\"\(Self.logSafe(plan.summary ?? ""))\""
+                "step=\(step) source=\(planSource) latency=\(Self.rounded(planLatencyMs))ms tokens=\(planTokens) done=\(plan.isDone) risk=\(review.maxRisk.rawValue) declaredRisk=\(plan.risk.rawValue) taskRisk=\(review.taskRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) actions=[\(planSignature)] note=\"\(Self.logSafe(plan.note))\" summary=\"\(Self.logSafe(plan.summary ?? ""))\""
             )
-            if let metrics = plannerResult.streamMetrics {
+            if let metrics = streamMetricsForLog {
                 DiagnosticLog.info("plan", "step=\(step) stream_metrics \(metrics.logFields)")
             }
             await onEvent(.plan(presentation))
@@ -561,6 +648,7 @@ public actor LoopEngine {
             }
 
             let approvalStrategy = Self.approvalStrategy(for: review)
+            var executedThisPlan: [PlannedAction] = []
             if approvalStrategy == .plan {
                 let gateOutcome = await requestGate(
                     runID: runID,
@@ -590,10 +678,10 @@ public actor LoopEngine {
             }
 
             // 5. 执行（串行；每个动作前再次确认 epoch；命令级确认时在危险动作前单独询问）
-            var executedThisPlan: [PlannedAction] = []
             for (offset, reviewedAction) in executableReviewed.enumerated() {
                 let action = reviewedAction.action
                 let index = offset + 1
+                var recheckIndexes: Set<Int>?
                 if case .actions(let riskyIndexes) = approvalStrategy, riskyIndexes.contains(reviewedAction.index) {
                     let scoped = PlanPresentation(
                         step: step,
@@ -624,7 +712,52 @@ public actor LoopEngine {
                             onEvent: onEvent
                         )
                     case .allowed:
+                        // 只复核刚被批准的这个危险动作的目标。
+                        recheckIndexes = [reviewedAction.index]
+                    }
+                } else if approvalStrategy == .plan, offset == 0 {
+                    // 整份计划批准后，在执行第一个动作前复核全部可执行动作的目标。
+                    recheckIndexes = Set(executableReviewed.map(\.index))
+                }
+
+                // 批准后目标再复核：等待确认期间界面可能变化（对话框切换、列表刷新、弹窗关闭）。
+                // 执行前用新鲜帧与最新控件清单确认目标仍在原位且文字未变，避免点到已被替换的控件。
+                if let recheckIndexes {
+                    guard isActive(runEpoch) else {
+                        return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                    }
+                    switch await recheckTargets(
+                        plan: plan,
+                        referencedElements: referencedElements,
+                        plannedElements: windowElements,
+                        actionIndexes: recheckIndexes,
+                        runEpoch: runEpoch
+                    ) {
+                    case .inactive:
+                        return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                    case .passed:
                         break
+                    case .failed(let reason):
+                        DiagnosticLog.warn("verify", "step=\(step) 确认后目标复核未通过：\(Self.logSafe(reason, limit: 160))")
+                        await trace.append(TraceRecord(
+                            runID: runID,
+                            kind: .phase,
+                            step: step,
+                            detail: "target_recheck=failed"
+                        ))
+                        var recorded = executedThisPlan.map(\.displaySummary)
+                        recorded.append("目标复核未通过：\(reason)，系统已跳过执行。请重新观察当前画面后再操作。")
+                        history.append(StepHistory(step: step, actions: recorded))
+                        repeatFeedbackSignature = nil
+                        if lastExecutedPlanSignature == planSignature {
+                            samePlanStreak += 1
+                        } else {
+                            samePlanStreak = 1
+                        }
+                        lastExecutedFrameDigest = frameDigest
+                        lastExecutedPlanSignature = planSignature
+                        await onEvent(.phase(.observingResult(step: step)))
+                        continue runLoop
                     }
                 }
 
@@ -731,6 +864,20 @@ public actor LoopEngine {
 
             consecutiveFailureSteps = 0
             history.append(StepHistory(step: step, executed: executedThisPlan))
+
+            // 本地快速路径命中的是一步式完整指令：动作成功执行后任务即完成，不再进入下一轮规划。
+            if let localRoute {
+                return await finish(
+                    runID: runID,
+                    status: .completed(summary: localRoute.completionSummary),
+                    profile: profile,
+                    startedAt: startedAt,
+                    steps: steps,
+                    planCount: planCount,
+                    executedCount: executedCount,
+                    onEvent: onEvent
+                )
+            }
 
             let mutatingExecuted = executedThisPlan.contains(where: Self.isMutatingAction)
             if !executedThisPlan.isEmpty, !options.dryRun {
@@ -879,6 +1026,62 @@ public actor LoopEngine {
 
     // MARK: - Helpers
 
+    private enum TargetRecheckOutcome: Sendable, Equatable {
+        case passed
+        case failed(String)
+        case inactive
+    }
+
+    /// 批准后、执行前复核目标：重新采一帧并读取最新控件清单，确认所选控件仍在原位且文字/角色未变。
+    /// 没有元素来源或计划里没有可定位的点击目标时直接放行，不做无依据拦截。
+    private func recheckTargets(
+        plan: ProposedPlan,
+        referencedElements: [Int: AXElementSummary],
+        plannedElements: [AXElementSummary],
+        actionIndexes: Set<Int>,
+        runEpoch: UInt64
+    ) async -> TargetRecheckOutcome {
+        guard elementProvider != nil || textRecognizer != nil else { return .passed }
+        var hasAnchor = false
+        for (index, action) in plan.actions.enumerated() {
+            guard actionIndexes.contains(index) else { continue }
+            if case .tap(let x, let y, _, _) = action {
+                if referencedElements[index] != nil
+                    || ElementTargeting.nearestElement(x: x, y: y, in: plannedElements) != nil {
+                    hasAnchor = true
+                    break
+                }
+            }
+        }
+        guard hasAnchor else { return .passed }
+
+        let freshFrame: FrameSnapshot
+        do {
+            freshFrame = try await frameSource.capture()
+        } catch {
+            if !isActive(runEpoch) || Self.isCancellation(error) { return .inactive }
+            return .failed("确认后无法重新截取屏幕以复核目标：\(Self.userMessage(for: error))")
+        }
+        guard isActive(runEpoch) else { return .inactive }
+        var currentElements: [AXElementSummary] = []
+        if let elementProvider {
+            currentElements = await elementProvider.elements(using: freshFrame.geometry)
+        }
+        if currentElements.isEmpty, let textRecognizer {
+            currentElements = await textRecognizer.recognize(in: freshFrame)
+        }
+        if let failure = ElementTargeting.verificationFailure(
+            plan: plan,
+            referencedElements: referencedElements,
+            plannedElements: plannedElements,
+            currentElements: currentElements,
+            actionIndexes: actionIndexes
+        ) {
+            return .failed(failure)
+        }
+        return .passed
+    }
+
     private func isActive(_ runEpoch: UInt64) -> Bool {
         !Task.isCancelled && epoch == runEpoch
     }
@@ -986,7 +1189,7 @@ public actor LoopEngine {
     /// 会产生界面效果的动作；wait/done/need_user 不改变画面，不用于判定 done 的画面变化。
     private static func isMutatingAction(_ action: PlannedAction) -> Bool {
         switch action {
-        case .tap, .type, .key, .scroll, .openApp, .menu:
+        case .tap, .tapElement, .type, .key, .scroll, .openApp, .menu:
             return true
         case .wait, .needUser, .done:
             return false

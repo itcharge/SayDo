@@ -43,6 +43,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var profiles: [ModelProfile]
     @Published private(set) var selectedProfileID: String
     @Published private(set) var runMode: RunMode
+    /// 隐私模式：只采目标应用窗口，其他窗口与密码框在编码前涂黑；找不到目标时整帧涂黑。
+    @Published private(set) var privacyModeEnabled = false
     @Published private(set) var keyConfigured = false
     @Published private(set) var keyStatusMessage = ""
     @Published private(set) var permissionsReady = true
@@ -93,6 +95,7 @@ final class AppModel: ObservableObject {
     private let traceFileURL: URL
     private var runTask: Task<Void, Never>?
     private var activeEngine: LoopEngine?
+    private var activeFrameSource: ScreenStreamSource?
     private var activeModelID = ""
     private var currentRunID: String?
     private var approvalContinuation: CheckedContinuation<ApprovalDecision, Never>?
@@ -128,6 +131,7 @@ final class AppModel: ObservableObject {
         static let voiceStreaming = "saydo.voice.streaming.v1"
         static let voiceLocale = "saydo.voice.locale.v1"
         static let voiceEngine = "saydo.voice.engine.v1"
+        static let privacyMode = "saydo.privacy.v1"
     }
 
     // MARK: - Init
@@ -181,6 +185,7 @@ final class AppModel: ObservableObject {
         } else {
             self.voiceStreamingEnabled = true
         }
+        self.privacyModeEnabled = defaults.bool(forKey: DefaultsKey.privacyMode)
         if let rawLocale = defaults.string(forKey: DefaultsKey.voiceLocale),
            let preference = VoiceLocalePreference(rawValue: rawLocale) {
             self.voiceLocalePreference = preference
@@ -260,6 +265,24 @@ final class AppModel: ObservableObject {
         guard enabled != voiceStreamingEnabled else { return }
         voiceStreamingEnabled = enabled
         defaults.set(enabled, forKey: DefaultsKey.voiceStreaming)
+    }
+
+    func setPrivacyModeEnabled(_ enabled: Bool) {
+        guard enabled != privacyModeEnabled else { return }
+        privacyModeEnabled = enabled
+        defaults.set(enabled, forKey: DefaultsKey.privacyMode)
+        DiagnosticLog.info("app", "privacy mode changed to \(enabled)")
+        if let source = activeFrameSource {
+            Task { await source.setPrivateMode(enabled) }
+        }
+    }
+
+    /// 结束或打断任务时停止常驻屏幕流，释放屏幕采集资源。
+    private func stopActiveFrameSource() {
+        let source = activeFrameSource
+        activeFrameSource = nil
+        guard let source else { return }
+        Task { await source.stop() }
     }
 
     func setVoiceLocalePreference(_ preference: VoiceLocalePreference) {
@@ -720,11 +743,14 @@ final class AppModel: ObservableObject {
         let completionVerifier: (any CompletionVerifying)? = profile.adapter == .replay
             ? nil
             : ModelCompletionVerifier(client: client, profile: profile)
+        let frameSource = ScreenStreamSource(
+            maxSide: profile.imagePolicy.maxSide,
+            jpegQuality: profile.imagePolicy.jpegQuality,
+            privateMode: privacyModeEnabled
+        )
+        activeFrameSource = frameSource
         let engine = LoopEngine(
-            frameSource: ScreenFrameSource(
-                maxSide: profile.imagePolicy.maxSide,
-                jpegQuality: profile.imagePolicy.jpegQuality
-            ),
+            frameSource: frameSource,
             executor: CGEventExecutor(
                 pointerOverlay: pointerOverlay,
                 onApplicationOpened: { [weak self] pid, bundle in
@@ -735,11 +761,12 @@ final class AppModel: ObservableObject {
             ),
             trace: JSONLTraceSink(fileURL: traceFileURL),
             elementProvider: SystemWindowElementProvider(),
-            completionVerifier: completionVerifier
+            completionVerifier: completionVerifier,
+            textRecognizer: VisionTextRecognizer()
         )
         activeEngine = engine
 
-        let options = RunOptions(mode: runMode, maxSteps: Self.maxSteps, dryRun: false)
+        let options = RunOptions(mode: runMode, maxSteps: Self.maxSteps, dryRun: false, localFastPath: true)
         let approver = HUDApprover(model: self)
 
         runTask = Task { [weak self] in
@@ -818,6 +845,7 @@ final class AppModel: ObservableObject {
         currentRunID = nil
         currentVoiceSegmentID = nil
         activeEngine = nil
+        stopActiveFrameSource()
         runTask = nil
         isRunning = false
         pointerOverlay?.hidePointer()
@@ -901,6 +929,7 @@ final class AppModel: ObservableObject {
         currentRunID = nil
         currentVoiceSegmentID = nil
         activeEngine = nil
+        stopActiveFrameSource()
         runTask = nil
         isRunning = false
         pointerOverlay?.hidePointer()
@@ -1004,6 +1033,7 @@ final class AppModel: ObservableObject {
         currentRunID = nil
         currentVoiceSegmentID = nil
         activeEngine = nil
+        stopActiveFrameSource()
         runTask = nil
         isRunning = false
         pointerOverlay?.hidePointer()
@@ -1579,6 +1609,7 @@ final class AppModel: ObservableObject {
         let segmentID = currentVoiceSegmentID
         runTask = nil
         activeEngine = nil
+        stopActiveFrameSource()
         currentRunID = nil
         currentVoiceSegmentID = nil
         isRunning = false

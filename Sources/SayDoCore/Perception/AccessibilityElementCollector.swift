@@ -8,6 +8,9 @@ import Foundation
 /// 坐标来自辅助功能（AX）元素的真实 frame 中心，而不是模型根据截图估算，
 /// 因此点击网页搜索框这类小控件时不会因为估算偏差落到旁边。
 public struct AXElementSummary: Sendable, Equatable {
+    /// 屏幕文字识别补出的标签角色（不是真实辅助功能控件）。
+    public static let ocrRole = "OCR文本"
+
     public let role: String
     public let label: String
     public let isTextInput: Bool

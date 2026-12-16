@@ -47,6 +47,10 @@ struct SettingsView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 300)
+                Toggle("隐私模式", isOn: privacyModeBinding)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("只采集目标应用窗口，其他应用窗口与密码输入框在编码前涂黑；找不到目标时整帧涂黑。")
                 Button("权限与引导") {
                     model.openOnboarding?()
                 }
@@ -57,6 +61,12 @@ struct SettingsView: View {
                 .font(Theme.detail)
                 .foregroundStyle(Theme.dim)
                 .fixedSize(horizontal: false, vertical: true)
+            if model.privacyModeEnabled {
+                Text("隐私模式已开启：模型只会看到目标应用窗口，其他应用窗口与密码输入框会被涂黑。")
+                    .font(Theme.detail)
+                    .foregroundStyle(Theme.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
@@ -66,6 +76,13 @@ struct SettingsView: View {
         Binding(
             get: { model.runMode },
             set: { model.setRunMode($0) }
+        )
+    }
+
+    private var privacyModeBinding: Binding<Bool> {
+        Binding(
+            get: { model.privacyModeEnabled },
+            set: { model.setPrivacyModeEnabled($0) }
         )
     }
 

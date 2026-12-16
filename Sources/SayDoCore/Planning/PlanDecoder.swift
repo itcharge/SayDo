@@ -158,6 +158,29 @@ public struct PlanDecoder: Sendable {
             }
             return .tap(x: x, y: y, button: button, count: count)
 
+        case "tap_element":
+            guard let rawID = dictionary["id"], !(rawID is NSNull) else {
+                throw PlanDecodingError.missingField("\(prefix).id")
+            }
+            let id = try Self.integer(rawID, field: "\(prefix).id")
+            guard id >= 1, id <= 200 else {
+                throw PlanDecodingError.invalidField("\(prefix).id")
+            }
+            let button: MouseButton
+            if let rawButton = dictionary["button"], !(rawButton is NSNull) {
+                guard let value = rawButton as? String, let parsed = MouseButton(rawValue: value) else {
+                    throw PlanDecodingError.invalidField("\(prefix).button")
+                }
+                button = parsed
+            } else {
+                button = .left
+            }
+            let count = try Self.optionalInteger(dictionary["count"], field: "\(prefix).count") ?? 1
+            guard count == 1 || count == 2 else {
+                throw PlanDecodingError.invalidField("\(prefix).count")
+            }
+            return .tapElement(id: id, button: button, count: count)
+
         case "type":
             guard let rawText = dictionary["text"], !(rawText is NSNull) else {
                 throw PlanDecodingError.missingField("\(prefix).text")

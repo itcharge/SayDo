@@ -419,7 +419,7 @@ final class HUDController {
                         y: screenFrame.maxY - ny * screenFrame.height
                     )
                 )
-            case .type, .key, .openApp, .menu, .wait, .needUser, .done:
+            case .tapElement, .type, .key, .openApp, .menu, .wait, .needUser, .done:
                 break
             }
         }
