@@ -1429,7 +1429,8 @@ struct LoopEngineTests {
                 summary: "已删除"
             ),
         ], chunkSize: 7)
-        let engine = LoopEngine(frameSource: frames, executor: executor, elementProvider: provider)
+        let trace = MemoryTraceSink()
+        let engine = LoopEngine(frameSource: frames, executor: executor, trace: trace, elementProvider: provider)
 
         let outcome = await engine.run(
             runID: "run-stream-command",
@@ -1452,5 +1453,11 @@ struct LoopEngineTests {
         #expect(requests.first?.presentation.approvalIndexes == [1])
         #expect(requests.first?.presentation.approvalSummaries == ["点击 (500, 500)"])
         #expect(await client.recordedRequests().count == 1)
+        let planRecords = await trace.recordedRecords().filter { $0.kind == .plan }
+        #expect(planRecords.contains { record in
+            record.detail?.contains("stream_metrics[") == true
+                && record.detail?.contains("streamingEnabled=1") == true
+                && record.detail?.contains("streamedActions=3") == true
+        })
     }
 }

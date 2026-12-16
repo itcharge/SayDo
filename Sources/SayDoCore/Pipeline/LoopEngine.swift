@@ -348,17 +348,21 @@ public actor LoopEngine {
                 preassessed: preassessed
             )
             let presentation = PlanPresentation(step: step, plan: plan, review: review)
+            let streamMetricsSuffix = plannerResult.streamMetrics.map { " stream_metrics[\($0.logFields)]" } ?? ""
             await trace.append(TraceRecord(
                 runID: runID,
                 kind: .plan,
                 step: step,
-                detail: "actions=\(executableActions.count) risk=\(review.maxRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) downgraded=\(review.effectiveMode != options.mode) tokens=\(plannerResult.usage?.totalTokens ?? 0) plan=[\(planSignature)]",
+                detail: "actions=\(executableActions.count) risk=\(review.maxRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) downgraded=\(review.effectiveMode != options.mode) tokens=\(plannerResult.usage?.totalTokens ?? 0) plan=[\(planSignature)]\(streamMetricsSuffix)",
                 durationMs: Self.rounded(plannerResult.modelLatencyMs)
             ))
             DiagnosticLog.info(
                 "plan",
                 "step=\(step) latency=\(Self.rounded(plannerResult.modelLatencyMs))ms tokens=\(plannerResult.usage?.totalTokens ?? 0) done=\(plan.isDone) risk=\(review.maxRisk.rawValue) declaredRisk=\(plan.risk.rawValue) taskRisk=\(review.taskRisk.rawValue) approval=\(review.requiresApproval) allowed=\(review.isAllowed) actions=[\(planSignature)] note=\"\(Self.logSafe(plan.note))\" summary=\"\(Self.logSafe(plan.summary ?? ""))\""
             )
+            if let metrics = plannerResult.streamMetrics {
+                DiagnosticLog.info("plan", "step=\(step) stream_metrics \(metrics.logFields)")
+            }
             await onEvent(.plan(presentation))
 
             guard review.isAllowed else {
