@@ -396,7 +396,7 @@ struct HUDView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(annotated ? "标注模式 · 不会执行" : riskHeadline)
                         .font(Theme.heading)
-                    Text(annotated ? "只展示计划与定位，不向桌面注入任何操作" : "核对动作与目标后，再决定是否允许这一步")
+                    Text(annotated ? "只展示计划与定位，不向桌面注入任何操作" : (model.currentPlan?.isScopedApproval == true ? "只需确认标出的危险动作，其余普通动作直接执行" : "核对动作与目标后，再决定是否允许这一步"))
                         .font(Theme.detail)
                         .foregroundStyle(Theme.dim)
                         .lineLimit(1)
@@ -408,7 +408,7 @@ struct HUDView: View {
             }
 
             if let plan = model.currentPlan {
-                let actions = plan.review.actions.filter { $0.action != .done }
+                let actions = plan.approvalActions
 
                 if !plan.plan.note.isEmpty {
                     Text(plan.plan.note)
@@ -458,6 +458,13 @@ struct HUDView: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(Theme.line, lineWidth: 0.75)
                     }
+                }
+
+                if plan.isScopedApproval {
+                    Text("本计划共 \(plan.executableSummaries.count) 个动作，其余普通动作将直接执行。")
+                        .font(Theme.detail)
+                        .foregroundStyle(Theme.dim)
+                        .lineLimit(1)
                 }
 
                 HStack(spacing: 6) {

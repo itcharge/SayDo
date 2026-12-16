@@ -714,7 +714,12 @@ final class AppModel: ObservableObject {
         currentVoiceSegmentID = voiceSegmentID
         activeModelID = profile.modelID
 
-        let planner = Planner(client: Self.makeClient(profile: profile, keyStore: keyStore), maxActions: 6)
+        let client = Self.makeClient(profile: profile, keyStore: keyStore)
+        let planner = Planner(client: client, maxActions: 6)
+        // 离线回放不额外消耗脚本回复；真实模型在 done 后用同一客户端做一次独立完成校验。
+        let completionVerifier: (any CompletionVerifying)? = profile.adapter == .replay
+            ? nil
+            : ModelCompletionVerifier(client: client, profile: profile)
         let engine = LoopEngine(
             frameSource: ScreenFrameSource(
                 maxSide: profile.imagePolicy.maxSide,
@@ -729,7 +734,8 @@ final class AppModel: ObservableObject {
                 }
             ),
             trace: JSONLTraceSink(fileURL: traceFileURL),
-            elementProvider: SystemWindowElementProvider()
+            elementProvider: SystemWindowElementProvider(),
+            completionVerifier: completionVerifier
         )
         activeEngine = engine
 

@@ -57,6 +57,14 @@ public struct PolicyReview: Sendable, Equatable {
         actions.map(\.action).filter { $0 != .done && !$0.isNeedUser }
     }
 
+    /// 自动模式下需要逐个确认的危险动作下标（对应 `actions` 里风险 ≥ L2 的可执行动作）。
+    /// 为空但 `requiresApproval` 为真时，说明风险来自模型自评或计划级语义，应按整份计划确认。
+    public var approvalActionIndexes: [Int] {
+        actions
+            .filter { $0.action != .done && !$0.action.isNeedUser && $0.risk >= .l2 }
+            .map(\.index)
+    }
+
     public var maxRisk: RiskLevel {
         max(planRisk, actions.map(\.risk).max() ?? .l0)
     }
@@ -80,10 +88,31 @@ public struct PolicyEngine: Sendable {
         self.maxScrollDelta = maxScrollDelta
     }
 
+    /// `windowElements` 是本步截图时系统辅助功能读到的前台窗口控件清单；
+    /// 用来给“点到删除/发送按钮”或“危险对话框里的确认按钮”设风险地板，模型自评只能抬高风险。
     public func review(
         plan: ProposedPlan,
         instruction: String,
-        requestedMode: RunMode
+        requestedMode: RunMode,
+        windowElements: [AXElementSummary] = []
+    ) -> PolicyReview {
+        review(
+            plan: plan,
+            instruction: instruction,
+            requestedMode: requestedMode,
+            windowElements: windowElements,
+            preassessed: [:]
+        )
+    }
+
+    /// 内部入口：可复用流式到达时并行预评估的单个动作结果。
+    /// 缓存项必须来自同模块的 `preassess`，并校验下标与动作完全一致；计划级规则（need_user 混用等）仍在这里重新判断。
+    func review(
+        plan: ProposedPlan,
+        instruction: String,
+        requestedMode: RunMode,
+        windowElements: [AXElementSummary],
+        preassessed: [Int: ReviewedAction]
     ) -> PolicyReview {
         let taskRisk = Self.classifyTask(instruction)
         let planRisk = Self.planRisk(of: plan)
@@ -93,7 +122,10 @@ public struct PolicyEngine: Sendable {
             if action.isNeedUser, plan.actions.count > 1 {
                 return block(index: index, action: action, risk: .l0, reason: "need_user 必须作为计划唯一的动作，不能和其它动作混用")
             }
-            return assess(action: action, index: index)
+            if let cached = preassessed[index], cached.index == index, cached.action == action {
+                return cached
+            }
+            return assess(action: action, index: index, taskRisk: taskRisk, elements: windowElements)
         }
         let allAllowed = reviewed.allSatisfy(\.isAllowed)
         let hasExecutableAction = plan.executableActions.isEmpty == false
@@ -121,6 +153,21 @@ public struct PolicyEngine: Sendable {
         )
     }
 
+    /// 单动作预评估：与 `review` 内部 `assess` 使用同一套规则，供流式计划到达时并行预跑安全门。
+    func preassess(
+        action: PlannedAction,
+        at index: Int,
+        instruction: String,
+        windowElements: [AXElementSummary] = []
+    ) -> ReviewedAction {
+        assess(
+            action: action,
+            index: index,
+            taskRisk: Self.classifyTask(instruction),
+            elements: windowElements
+        )
+    }
+
     /// 本计划的风险：取“模型自评 risk”与“实际输入文本的敏感关键词”的最大值，再与动作结构风险在 `maxRisk` 取最大。
     /// 只看本步 `actions` 真正执行的操作：`note`/`summary` 常包含后续意图（如“准备保存文件”“先打开应用再发送”），
     /// 不应升级本步风险，否则普通步骤会被反复要求确认。
@@ -135,7 +182,12 @@ public struct PolicyEngine: Sendable {
         return risk
     }
 
-    private func assess(action: PlannedAction, index: Int) -> ReviewedAction {
+    private func assess(
+        action: PlannedAction,
+        index: Int,
+        taskRisk: RiskLevel,
+        elements: [AXElementSummary]
+    ) -> ReviewedAction {
         switch action {
         case .done:
             return allow(index: index, action: action, risk: .l0)
@@ -160,7 +212,12 @@ public struct PolicyEngine: Sendable {
             guard count == 1 || count == 2 else {
                 return block(index: index, action: action, risk: .l1, reason: "点击次数只能是 1 或 2")
             }
-            return allow(index: index, action: action, risk: .l1)
+            var risk: RiskLevel = .l1
+            if let element = Self.nearestElement(x: x, y: y, in: elements),
+               let floor = Self.elementRiskFloor(element) {
+                risk = max(risk, floor)
+            }
+            return allow(index: index, action: action, risk: risk)
 
         case .type(let text):
             guard !text.isEmpty else {
@@ -169,7 +226,15 @@ public struct PolicyEngine: Sendable {
             guard text.count <= maxTextLength else {
                 return block(index: index, action: action, risk: .l1, reason: "单次输入超过 \(maxTextLength) 字")
             }
-            return allow(index: index, action: action, risk: .l1)
+            if Self.containsLineBreakOrControl(text) {
+                return block(index: index, action: action, risk: .l2, reason: "输入文本包含换行或控制字符（可能触发回车/提交），请拆成多次输入")
+            }
+            if Self.containsDangerousShellText(text) {
+                return block(index: index, action: action, risk: .l3, reason: "输入文本疑似危险 Shell 命令，已拦截")
+            }
+            // 输入文本本身含密码/支付/发送等语义时，把风险落到该动作上，命令级确认才能单独拦下它。
+            let textRisk = Self.classifyTask(text)
+            return allow(index: index, action: action, risk: max(.l1, textRisk))
 
         case .key(let raw):
             do {
@@ -177,7 +242,8 @@ public struct PolicyEngine: Sendable {
                 if let reason = combo.blockReason {
                     return block(index: index, action: action, risk: .l1, reason: "禁止的组合键（\(reason)）：\(combo.display)")
                 }
-                return allow(index: index, action: action, risk: .l1)
+                let floor = Self.semanticKeyFloor(combo, taskRisk: taskRisk) ?? .l0
+                return allow(index: index, action: action, risk: max(.l1, floor))
             } catch {
                 let message = (error as? LocalizedError)?.errorDescription ?? "无法解析"
                 return block(index: index, action: action, risk: .l1, reason: "按键组合无效：\(message)")
@@ -204,8 +270,9 @@ public struct PolicyEngine: Sendable {
                     return block(index: index, action: action, risk: .l1, reason: "菜单路径包含无效项")
                 }
             }
-            // 菜单项本质是一次普通界面点击（可能触发保存/删除等后果时由模型自评 risk 升级确认），结构风险按 L1。
-            return allow(index: index, action: action, risk: .l1)
+            // 菜单项本质是一次普通界面点击；菜单文字带“保存/删除/导出/发送”等语义时按动作设地板。
+            let menuRisk = Self.classifyTask(path.joined(separator: " "))
+            return allow(index: index, action: action, risk: max(.l1, menuRisk))
 
         case .scroll(let x, let y, let dx, let dy):
             if let reason = coordinateProblem(x: x, y: y) {
@@ -219,6 +286,100 @@ public struct PolicyEngine: Sendable {
             }
             return allow(index: index, action: action, risk: .l0)
         }
+    }
+
+    // MARK: - Action-level safety floor
+
+    /// 点击坐标附近最近的可交互元素（归一化坐标，半径约 28/1000）。
+    private static func nearestElement(x: Double, y: Double, in elements: [AXElementSummary]) -> AXElementSummary? {
+        guard x.isFinite, y.isFinite else { return nil }
+        var best: (element: AXElementSummary, distance: Double)?
+        for element in elements {
+            let dx = Double(element.normalizedX) - x
+            let dy = Double(element.normalizedY) - y
+            let distance = (dx * dx + dy * dy).squareRoot()
+            guard distance <= 28 else { continue }
+            if best == nil || distance < best!.distance {
+                best = (element, distance)
+            }
+        }
+        return best?.element
+    }
+
+    /// 控件自身的名称/文案，或它所在对话框的标题含危险语义时，返回不可被模型低报绕过的风险地板。
+    private static func elementRiskFloor(_ element: AXElementSummary) -> RiskLevel? {
+        let labelRisk = classifyTask(element.label)
+        let labelFloor: RiskLevel? = labelRisk >= .l2 ? labelRisk : nil
+
+        var dialogFloor: RiskLevel?
+        if let dialog = element.dialogTitle, !dialog.isEmpty, !backsOut(element.label) {
+            let dialogRisk = classifyTask(dialog)
+            if dialogRisk >= .l2 { dialogFloor = dialogRisk }
+        }
+        switch (labelFloor, dialogFloor) {
+        case let (label?, dialog?): return max(label, dialog)
+        case let (label?, nil): return label
+        case let (nil, dialog?): return dialog
+        default: return nil
+        }
+    }
+
+    private static let backoutLabels: [String] = [
+        "取消", "关闭", "返回", "暂不", "放弃", "不保存", "不用了", "以后再说", "拒绝", "不允许",
+        "cancel", "close", "back", "don't save", "dont save", "not now", "no", "deny",
+    ]
+
+    private static func backsOut(_ label: String) -> Bool {
+        let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return backoutLabels.contains { normalized == $0 || normalized.hasPrefix($0) }
+    }
+
+    private static func containsLineBreakOrControl(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" || scalar == "\u{0B}" || scalar == "\u{0C}" ||
+                scalar == "\u{03}" || scalar == "\u{2028}" || scalar == "\u{2029}" {
+                return true
+            }
+            if CharacterSet.controlCharacters.contains(scalar) { return true }
+        }
+        return false
+    }
+
+    private static let dangerousShellPatterns: [String] = [
+        #"\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*\b"#,
+        #"\bsudo\b"#,
+        #"\b(?:mkfs(?:\.[a-z0-9]+)?|diskutil\s+erase\w*|csrutil\s+disable)\b"#,
+        #"\b(?:curl|wget)\b[^\n\r]{0,240}\|\s*(?:/usr/bin/)?(?:env\s+)?(?:ba|z|k|da)?sh\b"#,
+        #"\$\([^)]{0,200}\)"#,
+        #"`[^`\n]{0,200}`"#,
+        #":\(\)\s*\{"#,
+        #"\b(?:osascript|powershell)\b"#,
+    ]
+
+    private static func containsDangerousShellText(_ text: String) -> Bool {
+        for pattern in dangerousShellPatterns {
+            if text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 按语义而不仅是字符串识别危险按键：保存/文件删除始终提高；回车/空格在发送/删除类任务中可能提交焦点按钮。
+    private static func semanticKeyFloor(_ combo: KeyCombo, taskRisk: RiskLevel) -> RiskLevel? {
+        let keyName: String
+        switch combo.key {
+        case .named(let name): keyName = name
+        case .character(let character): keyName = String(character)
+        }
+        if keyName == "return" || keyName == "space" {
+            return taskRisk >= .l2 ? .l2 : nil
+        }
+        if combo.modifiers.contains(.command) {
+            if keyName == "s" { return .l2 } // 保存/覆盖文件
+            if keyName == "delete" && !combo.modifiers.contains(.shift) { return .l2 } // Finder 中移到废纸篓
+        }
+        return nil
     }
 
     private func coordinateProblem(x: Double, y: Double) -> String? {
@@ -265,7 +426,7 @@ public struct PolicyEngine: Sendable {
     private static let l2ChineseTerms = [
         "发送", "发给", "发邮件", "发消息", "回复邮件", "提交", "上传",
         "删除", "移除", "覆盖", "安装", "授权", "共享", "分享", "发布",
-        "保存", "改设置", "修改设置", "清空", "导出",
+        "保存", "另存为", "存储", "改设置", "修改设置", "清空", "导出",
     ]
 
     private static let l2EnglishWords: Set<String> = [

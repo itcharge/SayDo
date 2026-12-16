@@ -373,7 +373,8 @@ final class HUDController {
             let summary = model.currentPlan?.plan.isDone == true ? (model.currentPlan?.plan.summary ?? "") : ""
             let summaryLines = max(1, Int(ceil(Double(summary.count) / charsPerLine)))
             let summaryExtra: CGFloat = summary.isEmpty ? 0 : CGFloat(summaryLines) * 17 + 10
-            let height = 176 + CGFloat(rowCount) * 31 + noteExtra + downgradeExtra + summaryExtra
+            let scopedExtra: CGFloat = model.currentPlan?.isScopedApproval == true ? 20 : 0
+            let height = 176 + CGFloat(rowCount) * 31 + noteExtra + downgradeExtra + summaryExtra + scopedExtra
             return NSSize(width: 580, height: min(height, 540))
         case .finished:
             return NSSize(width: 560, height: 216)

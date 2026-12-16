@@ -8,19 +8,27 @@ public struct RunOptions: Sendable, Equatable {
     public let needUserWaitMs: Int
     /// 等待用户处理期间两次截图检查的间隔。
     public let needUserPollMs: Int
+    /// 动作执行后等待画面变化的最长时间；超时后按画面未变化继续。0 表示不额外等待。
+    public let settleTimeoutMs: Int
+    /// 动作后轮询画面变化的间隔。
+    public let settlePollMs: Int
 
     public init(
         mode: RunMode = .auto,
         maxSteps: Int = 40,
         dryRun: Bool = false,
         needUserWaitMs: Int = 60_000,
-        needUserPollMs: Int = 1_000
+        needUserPollMs: Int = 1_000,
+        settleTimeoutMs: Int = 800,
+        settlePollMs: Int = 100
     ) {
         self.mode = mode
         self.maxSteps = max(1, min(60, maxSteps))
         self.dryRun = dryRun
         self.needUserWaitMs = max(0, min(300_000, needUserWaitMs))
         self.needUserPollMs = max(1, needUserPollMs)
+        self.settleTimeoutMs = max(0, min(3_000, settleTimeoutMs))
+        self.settlePollMs = max(10, min(1_000, settlePollMs))
     }
 }
 
@@ -28,11 +36,14 @@ public struct PlanPresentation: Sendable, Equatable {
     public let step: Int
     public let plan: ProposedPlan
     public let review: PolicyReview
+    /// 本次需要用户确认的动作下标（对应 `review.actions` 的 `index`）；`nil` 表示整份计划一起确认。
+    public let approvalIndexes: [Int]?
 
-    public init(step: Int, plan: ProposedPlan, review: PolicyReview) {
+    public init(step: Int, plan: ProposedPlan, review: PolicyReview, approvalIndexes: [Int]? = nil) {
         self.step = step
         self.plan = plan
         self.review = review
+        self.approvalIndexes = approvalIndexes
     }
 
     public var executableSummaries: [String] {
@@ -41,10 +52,22 @@ public struct PlanPresentation: Sendable, Equatable {
             .map { $0.action.displaySummary }
     }
 
+    /// 本次真正要用户确认的动作；整份计划确认时即全部可执行动作。
+    public var approvalActions: [ReviewedAction] {
+        let executable = review.actions.filter { $0.action != .done && !$0.action.isNeedUser }
+        guard let approvalIndexes else { return executable }
+        return executable.filter { approvalIndexes.contains($0.index) }
+    }
+
+    /// 是否只确认计划中的一部分动作（命令级确认，其余普通动作直接执行）。
+    public var isScopedApproval: Bool {
+        guard let approvalIndexes else { return false }
+        let executableCount = review.actions.filter { $0.action != .done && !$0.action.isNeedUser }.count
+        return approvalIndexes.count < executableCount
+    }
+
     public var approvalSummaries: [String] {
-        review.actions
-            .filter { $0.action != .done && !$0.action.isNeedUser }
-            .map { $0.action.displaySummary }
+        approvalActions.map { $0.action.displaySummary }
     }
 }
 
@@ -94,6 +117,7 @@ public actor LoopEngine {
     private let policy: PolicyEngine
     private let trace: any TraceSink
     private let elementProvider: (any WindowElementProviding)?
+    private let completionVerifier: (any CompletionVerifying)?
     private var epoch: UInt64 = 0
 
     public init(
@@ -101,13 +125,15 @@ public actor LoopEngine {
         executor: any ActionExecuting,
         policy: PolicyEngine = PolicyEngine(),
         trace: any TraceSink = NullTraceSink(),
-        elementProvider: (any WindowElementProviding)? = nil
+        elementProvider: (any WindowElementProviding)? = nil,
+        completionVerifier: (any CompletionVerifying)? = nil
     ) {
         self.frameSource = frameSource
         self.executor = executor
         self.policy = policy
         self.trace = trace
         self.elementProvider = elementProvider
+        self.completionVerifier = completionVerifier
     }
 
     /// 让当前运行失效；下一次事件派发前会看到 epoch 变化并停止。
@@ -169,8 +195,16 @@ public actor LoopEngine {
         let maxNeedUserResumes = 2
         var consecutiveFailureSteps = 0
         let maxConsecutiveFailureSteps = 3
-        // 动作执行后稍等界面稳定（对话框弹出/切换动画、应用切换）再采下一帧，避免截到过渡状态。
-        let postActionSettleNanos: UInt64 = 220_000_000
+        /// 动作后等待期间若画面已变化，把变化帧留给下一轮直接使用，避免重复采屏。
+        var prefetchedFrame: FrameSnapshot?
+        /// 最后一次会改变界面的动作执行后，画面是否出现了可见变化：true 变化 / false 超时未变化 / nil 未知（不支持等待或尚未动作）。
+        var lastActionScreenChange: Bool?
+        var completionRetryCount = 0
+        let maxCompletionRetries = 2
+        var unchangedDoneRejections = 0
+        let maxUnchangedDoneRejections = 2
+        /// 已因重复计划给过一次反馈的签名；同一签名再次重复就直接停止。
+        var repeatFeedbackSignature: String?
 
         runLoop: while steps < options.maxSteps {
             guard isActive(runEpoch) else {
@@ -184,23 +218,29 @@ public actor LoopEngine {
             await onEvent(.phase(.capturing(step: step)))
             let captureStarted = Self.uptime()
             let frame: FrameSnapshot
-            do {
-                frame = try await frameSource.capture()
-            } catch {
-                DiagnosticLog.error("capture", "step=\(step) 采屏失败：\(Self.userMessage(for: error))")
-                if !isActive(runEpoch) || Self.isCancellation(error) {
-                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+            if let prefetched = prefetchedFrame {
+                prefetchedFrame = nil
+                frame = prefetched
+                DiagnosticLog.debug("capture", "step=\(step) 复用动作后变化帧 seq=\(prefetched.sequence)")
+            } else {
+                do {
+                    frame = try await frameSource.capture()
+                } catch {
+                    DiagnosticLog.error("capture", "step=\(step) 采屏失败：\(Self.userMessage(for: error))")
+                    if !isActive(runEpoch) || Self.isCancellation(error) {
+                        return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                    }
+                    return await finish(
+                        runID: runID,
+                        status: .failed(message: Self.userMessage(for: error)),
+                        profile: profile,
+                        startedAt: startedAt,
+                        steps: steps,
+                        planCount: planCount,
+                        executedCount: executedCount,
+                        onEvent: onEvent
+                    )
                 }
-                return await finish(
-                    runID: runID,
-                    status: .failed(message: Self.userMessage(for: error)),
-                    profile: profile,
-                    startedAt: startedAt,
-                    steps: steps,
-                    planCount: planCount,
-                    executedCount: executedCount,
-                    onEvent: onEvent
-                )
             }
             guard isActive(runEpoch) else {
                 return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
@@ -242,6 +282,12 @@ public actor LoopEngine {
                 windowElements = []
             }
             let plannerResult: PlannerResult
+            /// 流式到达的动作在这里并行预跑安全门；完整计划仍由 PolicyEngine 复核后再决定是否执行。
+            let streamingGate = StreamingPolicyGate(
+                policy: policy,
+                instruction: trimmedInstruction,
+                windowElements: windowElements
+            )
             do {
                 plannerResult = try await planner.plan(
                     instruction: trimmedInstruction,
@@ -249,7 +295,10 @@ public actor LoopEngine {
                     history: history,
                     profile: profile,
                     windowElements: windowElements,
-                    priorContext: priorContext
+                    priorContext: priorContext,
+                    onAction: { event in
+                        await streamingGate.submit(event)
+                    }
                 )
             } catch {
                 DiagnosticLog.error("plan", "step=\(step) 规划失败：\(Self.userMessage(for: error))")
@@ -283,7 +332,21 @@ public actor LoopEngine {
             let plan = plannerResult.plan
             let executableActions = plan.executableActions
             let planSignature = executableActions.map { $0.displaySummary }.joined(separator: " | ")
-            let review = policy.review(plan: plan, instruction: trimmedInstruction, requestedMode: options.mode)
+            let preassessed = await streamingGate.collect()
+            let streamedActionCount = await streamingGate.submittedCount()
+            if streamedActionCount > 0 {
+                DiagnosticLog.debug(
+                    "plan",
+                    "step=\(step) 流式安全门预评估 actions=\(streamedActionCount) 命中缓存=\(preassessed.count)"
+                )
+            }
+            let review = policy.review(
+                plan: plan,
+                instruction: trimmedInstruction,
+                requestedMode: options.mode,
+                windowElements: windowElements,
+                preassessed: preassessed
+            )
             let presentation = PlanPresentation(step: step, plan: plan, review: review)
             await trace.append(TraceRecord(
                 runID: runID,
@@ -351,6 +414,7 @@ public actor LoopEngine {
                 ))
                 let waitDeadline = Self.uptime() + Double(options.needUserWaitMs) / 1000.0
                 var resumed = false
+                var resumedFrame: FrameSnapshot?
                 while Self.uptime() < waitDeadline {
                     try? await Task.sleep(nanoseconds: UInt64(options.needUserPollMs) * 1_000_000)
                     if !isActive(runEpoch) || Self.cancellationRequested() {
@@ -360,6 +424,7 @@ public actor LoopEngine {
                     let polledDigest = FrameFingerprint.digest(of: polled.imageData)
                     if polledDigest != frameDigest {
                         resumed = true
+                        resumedFrame = polled
                         break
                     }
                 }
@@ -383,53 +448,80 @@ public actor LoopEngine {
                 lastExecutedPlanSignature = nil
                 samePlanStreak = 0
                 unchangedStreak = 0
-                if !options.dryRun {
-                    try? await Task.sleep(nanoseconds: postActionSettleNanos)
-                }
+                repeatFeedbackSignature = nil
+                prefetchedFrame = resumedFrame
                 await onEvent(.phase(.observingResult(step: step)))
                 continue runLoop
             }
 
-            // 防止空转：不重复询问/执行相同的计划；画面连续无变化也会停止。
+            // 防止空转：不重复询问/执行相同的计划；第一次先把“没效果，换方法”反馈给模型，再犯才停止。
             if !plan.isDone, !executableActions.isEmpty {
                 if let lastSignature = lastExecutedPlanSignature, planSignature == lastSignature {
-                    if screenUnchanged {
+                    let repeatedWithoutChange = screenUnchanged
+                    let repeatedTooOften = samePlanStreak >= maxSamePlanStreak
+                    if repeatedWithoutChange || repeatedTooOften {
+                        if repeatFeedbackSignature == planSignature {
+                            if repeatedWithoutChange {
+                                let ringSummary = await recentFrameDigestsSummary()
+                                DiagnosticLog.warn(
+                                    "loop",
+                                    "step=\(step) 画面 digest=\(frameDigest) 未变化且重复计划已反馈仍未改变（\(planSignature)），停止避免重复确认 ring=[\(ringSummary)]"
+                                )
+                                return await finish(
+                                    runID: runID,
+                                    status: .failed(message: "屏幕画面没有变化，模型又给出了与上一步相同的计划（\(planSignature)），已停止以免空转。若目标应用卡在保存/打开对话框或没有响应，请先处理该窗口后重试；如果页面被登录/注册/验证弹窗挡住，请先关闭弹窗或手动登录后再试。"),
+                                    profile: profile,
+                                    startedAt: startedAt,
+                                    steps: steps,
+                                    planCount: planCount,
+                                    executedCount: executedCount,
+                                    onEvent: onEvent
+                                )
+                            }
+                            let ringSummary = await recentFrameDigestsSummary()
+                            DiagnosticLog.warn(
+                                "loop",
+                                "step=\(step) 计划与上一步相同（\(planSignature)）已连续执行 \(samePlanStreak) 次且反馈后仍重复，停止避免反复确认；digest=\(frameDigest) 与上一步不同但画面可能只有细微变化 ring=[\(ringSummary)]"
+                            )
+                            return await finish(
+                                runID: runID,
+                                status: .failed(message: "模型已连续 \(samePlanStreak) 次给出相同的计划（\(planSignature)），但画面没有实质进展，已停止以免空转。常见原因是目标应用没有响应、卡在保存/打开对话框，或页面被登录/验证弹窗遮挡：请先关闭卡住的窗口或手动处理弹窗后重试，或打开诊断日志查看每步画面与焦点。"),
+                                profile: profile,
+                                startedAt: startedAt,
+                                steps: steps,
+                                planCount: planCount,
+                                executedCount: executedCount,
+                                onEvent: onEvent
+                            )
+                        }
+
+                        repeatFeedbackSignature = planSignature
+                        let feedback: String
+                        if repeatedWithoutChange {
+                            feedback = "上一步已给出相同计划（\(planSignature)），但屏幕画面没有任何变化，系统已跳过这次执行。请重新观察当前画面并换一种方法（例如关闭卡住的对话框、点击其它控件），不要再次提交同一计划。"
+                        } else {
+                            feedback = "你已连续给出相同的计划（\(planSignature)），但画面没有实质进展，系统已跳过这次执行。请换一种不同的方法，不要再次提交同一计划。"
+                        }
+                        history.append(StepHistory(step: step, actions: [feedback]))
                         DiagnosticLog.warn(
                             "loop",
-                            "step=\(step) 画面 digest=\(frameDigest) 未变化且计划与上一步相同（\(planSignature)），停止避免重复确认"
+                            "step=\(step) 重复计划先反馈并跳过执行（首次）signature=\(planSignature) digest=\(frameDigest)"
                         )
-                        return await finish(
+                        await trace.append(TraceRecord(
                             runID: runID,
-                            status: .failed(message: "屏幕画面没有变化，模型又给出了与上一步相同的计划（\(planSignature)），已停止以免空转。若目标应用卡在保存/打开对话框或没有响应，请先处理该窗口后重试；如果页面被登录/注册/验证弹窗挡住，请先关闭弹窗或手动登录后再试。"),
-                            profile: profile,
-                            startedAt: startedAt,
-                            steps: steps,
-                            planCount: planCount,
-                            executedCount: executedCount,
-                            onEvent: onEvent
-                        )
-                    }
-                    if samePlanStreak >= maxSamePlanStreak {
-                        DiagnosticLog.warn(
-                            "loop",
-                            "step=\(step) 计划与上一步相同（\(planSignature)）已连续执行 \(samePlanStreak) 次，停止避免反复确认；digest=\(frameDigest) 与上一步不同但画面可能只有细微变化"
-                        )
-                        return await finish(
-                            runID: runID,
-                            status: .failed(message: "模型已连续 \(samePlanStreak) 次给出相同的计划（\(planSignature)），但画面没有实质进展，已停止以免空转。常见原因是目标应用没有响应、卡在保存/打开对话框，或页面被登录/验证弹窗遮挡：请先关闭卡住的窗口或手动处理弹窗后重试，或打开诊断日志查看每步画面与焦点。"),
-                            profile: profile,
-                            startedAt: startedAt,
-                            steps: steps,
-                            planCount: planCount,
-                            executedCount: executedCount,
-                            onEvent: onEvent
-                        )
+                            kind: .phase,
+                            step: step,
+                            detail: "repeat_skipped feedback=1"
+                        ))
+                        await onEvent(.phase(.observingResult(step: step)))
+                        continue runLoop
                     }
                 }
                 if unchangedStreak >= maxUnchangedSteps {
+                    let ringSummary = await recentFrameDigestsSummary()
                     DiagnosticLog.warn(
                         "loop",
-                        "step=\(step) 画面连续 \(unchangedStreak) 步未变化 digest=\(frameDigest)，停止避免空转"
+                        "step=\(step) 画面连续 \(unchangedStreak) 步未变化 digest=\(frameDigest)，停止避免空转 ring=[\(ringSummary)]"
                     )
                     return await finish(
                         runID: runID,
@@ -444,42 +536,14 @@ public actor LoopEngine {
                 }
             }
 
-            // 4. 需要时请求用户确认（批准绑定当前计划与本次运行）
-            if review.requiresApproval {
-                await onEvent(.phase(.awaitingApproval(step: step)))
-                let approvalStarted = Self.uptime()
-                let request = ApprovalRequest(runID: runID, step: step, presentation: presentation)
-                DiagnosticLog.info("approval", "step=\(step) 等待用户确认 actions=[\(planSignature)]")
-                let decision = await approver.requestApproval(request)
-                let approvalDuration = Self.milliseconds(since: approvalStarted)
-                DiagnosticLog.info("approval", "step=\(step) decision=\(decision == .allowOnce ? "allowOnce" : "deny") waitMs=\(approvalDuration)")
-                await trace.append(TraceRecord(
-                    runID: runID,
-                    kind: .approval,
-                    step: step,
-                    detail: decision == .allowOnce ? "decision=allowOnce" : "decision=deny",
-                    durationMs: approvalDuration
-                ))
-                guard isActive(runEpoch) else {
-                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
-                }
-                guard decision == .allowOnce else {
-                    return await finish(
-                        runID: runID,
-                        status: .cancelled(reason: "你拒绝了这份计划，未执行任何操作。"),
-                        profile: profile,
-                        startedAt: startedAt,
-                        steps: steps,
-                        planCount: planCount,
-                        executedCount: executedCount,
-                        onEvent: onEvent
-                    )
-                }
-            }
-
-            // 5. 执行（串行；每个动作前再次确认 epoch）
-            let actions = executableActions
-            if actions.isEmpty {
+            // 4. 需要时请求用户确认：
+            //    - 步步确认模式：整份计划一次确认；
+            //    - 自动模式：只对危险动作逐个确认（命令级），同计划里的普通动作直接执行；
+            //      若风险只来自模型自评/计划级语义而没有单个危险动作，则退回整份计划一次确认。
+            let executableReviewed = review.actions.filter { $0.action != .done && !$0.action.isNeedUser }
+            let actions = executableReviewed.map(\.action)
+            if actions.isEmpty, !plan.isDone {
+                // 非 done 的空动作计划在 need_user 分流后不应出现；保留收口避免空转。
                 return await finish(
                     runID: runID,
                     status: .completed(summary: plan.summary),
@@ -492,13 +556,78 @@ public actor LoopEngine {
                 )
             }
 
+            let approvalStrategy = Self.approvalStrategy(for: review)
+            if approvalStrategy == .plan {
+                let gateOutcome = await requestGate(
+                    runID: runID,
+                    step: step,
+                    presentation: presentation,
+                    approver: approver,
+                    runEpoch: runEpoch,
+                    onEvent: onEvent
+                )
+                switch gateOutcome {
+                case .inactive:
+                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                case .denied:
+                    return await finish(
+                        runID: runID,
+                        status: .cancelled(reason: "你拒绝了这份计划，未执行任何操作。"),
+                        profile: profile,
+                        startedAt: startedAt,
+                        steps: steps,
+                        planCount: planCount,
+                        executedCount: executedCount,
+                        onEvent: onEvent
+                    )
+                case .allowed:
+                    break
+                }
+            }
+
+            // 5. 执行（串行；每个动作前再次确认 epoch；命令级确认时在危险动作前单独询问）
             var executedThisPlan: [PlannedAction] = []
-            for (offset, action) in actions.enumerated() {
+            for (offset, reviewedAction) in executableReviewed.enumerated() {
+                let action = reviewedAction.action
+                let index = offset + 1
+                if case .actions(let riskyIndexes) = approvalStrategy, riskyIndexes.contains(reviewedAction.index) {
+                    let scoped = PlanPresentation(
+                        step: step,
+                        plan: plan,
+                        review: review,
+                        approvalIndexes: [reviewedAction.index]
+                    )
+                    let gateOutcome = await requestGate(
+                        runID: runID,
+                        step: step,
+                        presentation: scoped,
+                        approver: approver,
+                        runEpoch: runEpoch,
+                        onEvent: onEvent
+                    )
+                    switch gateOutcome {
+                    case .inactive:
+                        return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                    case .denied:
+                        return await finish(
+                            runID: runID,
+                            status: .cancelled(reason: "你拒绝了第 \(reviewedAction.index + 1) 个动作「\(action.displaySummary)」，已停止，未执行该动作。"),
+                            profile: profile,
+                            startedAt: startedAt,
+                            steps: steps,
+                            planCount: planCount,
+                            executedCount: executedCount,
+                            onEvent: onEvent
+                        )
+                    case .allowed:
+                        break
+                    }
+                }
+
                 guard isActive(runEpoch) else {
                     return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
                 }
 
-                let index = offset + 1
                 await onEvent(.phase(.executing(step: step, index: index, total: actions.count)))
                 let actionStarted = Self.uptime()
                 do {
@@ -556,11 +685,24 @@ public actor LoopEngine {
                         samePlanStreak += 1
                     } else {
                         samePlanStreak = 1
+                        repeatFeedbackSignature = nil
                     }
                     lastExecutedFrameDigest = frameDigest
                     lastExecutedPlanSignature = planSignature
                     if !options.dryRun {
-                        try? await Task.sleep(nanoseconds: postActionSettleNanos)
+                        let settled = await settle(after: frame, options: options)
+                        guard isActive(runEpoch) else {
+                            return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                        }
+                        switch settled {
+                        case .changed(let changed):
+                            prefetchedFrame = changed
+                            if Self.isMutatingAction(action) { lastActionScreenChange = true }
+                        case .unchanged:
+                            if Self.isMutatingAction(action) { lastActionScreenChange = false }
+                        case .unsupported:
+                            if Self.isMutatingAction(action) { lastActionScreenChange = nil }
+                        }
                     }
                     await onEvent(.phase(.observingResult(step: step)))
                     continue runLoop
@@ -586,7 +728,111 @@ public actor LoopEngine {
             consecutiveFailureSteps = 0
             history.append(StepHistory(step: step, executed: executedThisPlan))
 
+            let mutatingExecuted = executedThisPlan.contains(where: Self.isMutatingAction)
+            if !executedThisPlan.isEmpty, !options.dryRun {
+                let settled = await settle(after: frame, options: options)
+                guard isActive(runEpoch) else {
+                    return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                }
+                switch settled {
+                case .changed(let changed):
+                    prefetchedFrame = changed
+                    if mutatingExecuted { lastActionScreenChange = true }
+                case .unchanged:
+                    if mutatingExecuted { lastActionScreenChange = false }
+                case .unsupported:
+                    if mutatingExecuted { lastActionScreenChange = nil }
+                }
+            }
+
             if plan.isDone {
+                if lastActionScreenChange == false {
+                    unchangedDoneRejections += 1
+                    let ringSummary = await recentFrameDigestsSummary()
+                    DiagnosticLog.warn(
+                        "verify",
+                        "step=\(step) 拒绝 done：最后动作后画面无可见变化（\(unchangedDoneRejections)/\(maxUnchangedDoneRejections)）ring=[\(ringSummary)]"
+                    )
+                    await trace.append(TraceRecord(
+                        runID: runID,
+                        kind: .phase,
+                        step: step,
+                        detail: "done_rejected=no_screen_change"
+                    ))
+                    if unchangedDoneRejections >= maxUnchangedDoneRejections || steps >= options.maxSteps {
+                        return await finish(
+                            runID: runID,
+                            status: .failed(message: "模型声称任务已完成，但最后的操作执行后屏幕没有任何可见变化，已停止以免误报。请检查目标应用是否响应，或手动核对结果。"),
+                            profile: profile,
+                            startedAt: startedAt,
+                            steps: steps,
+                            planCount: planCount,
+                            executedCount: executedCount,
+                            onEvent: onEvent
+                        )
+                    }
+                    history.append(StepHistory(step: step, actions: [
+                        "done 被拒绝：最后的操作执行后屏幕没有任何可见变化。请观察当前画面；如果操作没生效，换一种方法继续；如果确实已经完成，请先用能引起画面变化的操作确认结果。",
+                    ]))
+                    repeatFeedbackSignature = nil
+                    await onEvent(.phase(.observingResult(step: step)))
+                    continue runLoop
+                }
+
+                if let completionVerifier, !options.dryRun {
+                    let verifyFrame = prefetchedFrame ?? frame
+                    let check = await completionVerifier.verify(
+                        instruction: trimmedInstruction,
+                        summary: plan.summary ?? "",
+                        frame: verifyFrame
+                    )
+                    guard isActive(runEpoch) else {
+                        return await cancelled(runID: runID, profile: profile, startedAt: startedAt, steps: steps, planCount: planCount, executedCount: executedCount, onEvent: onEvent)
+                    }
+                    switch check {
+                    case .complete(let confidence, let reason):
+                        DiagnosticLog.info(
+                            "verify",
+                            "step=\(step) 完成校验通过 confidence=\(Self.rounded(confidence)) reason=\"\(Self.logSafe(reason))\""
+                        )
+                        await trace.append(TraceRecord(
+                            runID: runID,
+                            kind: .phase,
+                            step: step,
+                            detail: "verify=complete confidence=\(Self.rounded(confidence))"
+                        ))
+                    case .unavailable(let reason):
+                        DiagnosticLog.warn("verify", "step=\(step) 完成校验不可用：\(Self.logSafe(reason))，按已完成处理")
+                        await trace.append(TraceRecord(runID: runID, kind: .phase, step: step, detail: "verify=unavailable"))
+                    case .incomplete(let reason):
+                        completionRetryCount += 1
+                        DiagnosticLog.warn(
+                            "verify",
+                            "step=\(step) 完成校验未通过（\(completionRetryCount)/\(maxCompletionRetries)）：\(Self.logSafe(reason))"
+                        )
+                        await trace.append(TraceRecord(runID: runID, kind: .phase, step: step, detail: "verify=incomplete"))
+                        if completionRetryCount >= maxCompletionRetries || steps >= options.maxSteps {
+                            return await finish(
+                                runID: runID,
+                                status: .failed(message: "模型声称任务已完成，但独立校验未通过：\(reason)。已停止，请核对当前屏幕确认结果。"),
+                                profile: profile,
+                                startedAt: startedAt,
+                                steps: steps,
+                                planCount: planCount,
+                                executedCount: executedCount,
+                                onEvent: onEvent
+                            )
+                        }
+                        history.append(StepHistory(step: step, actions: [
+                            "完成校验未通过：\(reason)。当前屏幕不足以证明任务完成，请对照画面继续操作或修正，再重新确认；不要直接重复 done。",
+                        ]))
+                        unchangedDoneRejections = 0
+                        repeatFeedbackSignature = nil
+                        await onEvent(.phase(.observingResult(step: step)))
+                        continue runLoop
+                    }
+                }
+
                 return await finish(
                     runID: runID,
                     status: .completed(summary: plan.summary),
@@ -599,18 +845,19 @@ public actor LoopEngine {
                 )
             }
 
+            completionRetryCount = 0
+            unchangedDoneRejections = 0
+
             // 下一步据此判断是否有进展：画面按“执行前那一帧”的指纹比较，计划按脱敏摘要比较。
             if lastExecutedPlanSignature == planSignature {
                 samePlanStreak += 1
             } else {
                 samePlanStreak = 1
+                repeatFeedbackSignature = nil
             }
             lastExecutedFrameDigest = frameDigest
             lastExecutedPlanSignature = planSignature
             DiagnosticLog.debug("loop", "step=\(step) 已执行计划，samePlanStreak=\(samePlanStreak) unchangedStreak=\(unchangedStreak) digest=\(frameDigest)")
-            if !options.dryRun {
-                try? await Task.sleep(nanoseconds: postActionSettleNanos)
-            }
             await onEvent(.phase(.observingResult(step: step)))
         }
 
@@ -732,6 +979,99 @@ public actor LoopEngine {
         return "发生未知错误（\(type(of: error))）。"
     }
 
+    /// 会产生界面效果的动作；wait/done/need_user 不改变画面，不用于判定 done 的画面变化。
+    private static func isMutatingAction(_ action: PlannedAction) -> Bool {
+        switch action {
+        case .tap, .type, .key, .scroll, .openApp, .menu:
+            return true
+        case .wait, .needUser, .done:
+            return false
+        }
+    }
+
+    /// 动作后等待画面变化；不支持或 dry-run 时立即返回，不拖慢流程。
+    private func settle(after frame: FrameSnapshot, options: RunOptions) async -> FrameChangeOutcome {
+        guard !options.dryRun, options.settleTimeoutMs > 0 else { return .unsupported }
+        return await frameSource.waitForChange(
+            from: frame,
+            timeoutMs: options.settleTimeoutMs,
+            pollMs: options.settlePollMs
+        )
+    }
+
+    /// 最近几帧的指纹摘要（旧→新），只用于停顿诊断，不包含图像内容。
+    private func recentFrameDigestsSummary(limit: Int = 4) async -> String {
+        let frames = await frameSource.recentFrames(limit: limit)
+        return frames.map { FrameFingerprint.digest(of: $0.imageData) }.joined(separator: ",")
+    }
+
+    private enum ApprovalStrategy: Sendable, Equatable {
+        /// 无需确认。
+        case none
+        /// 整份计划一次确认（步步确认模式，或风险只来自计划级语义/模型自评）。
+        case plan
+        /// 只对指定下标的危险动作逐个确认，其余动作直接执行（自动模式命令级确认）。
+        case actions(Set<Int>)
+    }
+
+    private enum ApprovalGateOutcome: Sendable, Equatable {
+        case allowed
+        case denied
+        case inactive
+    }
+
+    private static func approvalStrategy(for review: PolicyReview) -> ApprovalStrategy {
+        guard review.requiresApproval else { return .none }
+        switch review.effectiveMode {
+        case .annotate:
+            return .none
+        case .confirm:
+            return .plan
+        case .auto:
+            let risky = Set(review.approvalActionIndexes)
+            return risky.isEmpty ? .plan : .actions(risky)
+        }
+    }
+
+    /// 请求用户确认一次：记录事件/轨迹，并区分“用户拒绝”和“等待期间任务已失效”。
+    private func requestGate(
+        runID: String,
+        step: Int,
+        presentation: PlanPresentation,
+        approver: any PlanApproving,
+        runEpoch: UInt64,
+        onEvent: @escaping @Sendable (RunEvent) async -> Void
+    ) async -> ApprovalGateOutcome {
+        await onEvent(.phase(.awaitingApproval(step: step)))
+        let approvalStarted = Self.uptime()
+        let request = ApprovalRequest(runID: runID, step: step, presentation: presentation)
+        let scope: String
+        if let indexes = presentation.approvalIndexes {
+            scope = "scope=action:\(indexes.map { String($0 + 1) }.joined(separator: ","))"
+        } else {
+            scope = "scope=plan"
+        }
+        DiagnosticLog.info(
+            "approval",
+            "step=\(step) \(scope) 等待用户确认 actions=[\(presentation.approvalSummaries.joined(separator: " | "))]"
+        )
+        let decision = await approver.requestApproval(request)
+        let approvalDuration = Self.milliseconds(since: approvalStarted)
+        DiagnosticLog.info(
+            "approval",
+            "step=\(step) \(scope) decision=\(decision == .allowOnce ? "allowOnce" : "deny") waitMs=\(approvalDuration)"
+        )
+        await trace.append(TraceRecord(
+            runID: runID,
+            kind: .approval,
+            step: step,
+            detail: "decision=\(decision == .allowOnce ? "allowOnce" : "deny") \(scope)",
+            durationMs: approvalDuration
+        ))
+        guard isActive(runEpoch) else { return .inactive }
+        return decision == .allowOnce ? .allowed : .denied
+    }
+
     private static func uptime() -> Double {
         ProcessInfo.processInfo.systemUptime
     }
@@ -752,5 +1092,46 @@ public actor LoopEngine {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard collapsed.count > limit else { return collapsed }
         return String(collapsed.prefix(limit)) + "…"
+    }
+}
+
+/// 流式计划到达时的并行安全门：每个动作一解出就提交独立任务评估，完整计划到达后统一取回。
+actor StreamingPolicyGate {
+    private let policy: PolicyEngine
+    private let instruction: String
+    private let windowElements: [AXElementSummary]
+    private var tasks: [Int: Task<ReviewedAction, Never>] = [:]
+    private var submitted = 0
+
+    init(policy: PolicyEngine, instruction: String, windowElements: [AXElementSummary]) {
+        self.policy = policy
+        self.instruction = instruction
+        self.windowElements = windowElements
+    }
+
+    func submit(_ event: PlanActionEvent) {
+        guard tasks[event.index] == nil else { return }
+        submitted += 1
+        let policy = self.policy
+        let instruction = self.instruction
+        let elements = self.windowElements
+        tasks[event.index] = Task.detached(priority: .userInitiated) {
+            policy.preassess(
+                action: event.action,
+                at: event.index,
+                instruction: instruction,
+                windowElements: elements
+            )
+        }
+    }
+
+    func submittedCount() -> Int { submitted }
+
+    func collect() async -> [Int: ReviewedAction] {
+        var collected: [Int: ReviewedAction] = [:]
+        for (index, task) in tasks {
+            collected[index] = await task.value
+        }
+        return collected
     }
 }

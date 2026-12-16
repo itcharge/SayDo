@@ -44,7 +44,8 @@ public struct Planner: Sendable {
         history: [StepHistory],
         profile: ModelProfile,
         windowElements: [AXElementSummary] = [],
-        priorContext: String = ""
+        priorContext: String = "",
+        onAction: (@Sendable (PlanActionEvent) async -> Void)? = nil
     ) async throws -> PlannerResult {
         guard profile.capabilities.vision else {
             throw ModelClientError.visionRequired
@@ -71,7 +72,20 @@ public struct Planner: Sendable {
         )
 
         let started = ProcessInfo.processInfo.systemUptime
-        let reply = try await client.complete(request)
+        let reply: CompletionReply
+        if let onAction, profile.capabilities.streaming {
+            // 流式模式：动作对象一收全就提前解出并回调（供并行安全门预评估）；
+            // 完整回复返回后仍由 PlanDecoder 严格校验整份计划，校验前不执行任何动作。
+            let parser = PlanActionStreamParser(maxActions: maxActions)
+            reply = try await client.completeStreaming(request) { delta in
+                let events = await parser.append(delta)
+                for event in events {
+                    await onAction(event)
+                }
+            }
+        } else {
+            reply = try await client.complete(request)
+        }
         let latencyMs = max(0, (ProcessInfo.processInfo.systemUptime - started) * 1000)
         let plan = try decoder.decode(reply.content)
 

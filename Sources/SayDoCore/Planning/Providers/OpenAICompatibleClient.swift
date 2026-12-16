@@ -21,6 +21,34 @@ public protocol HTTPTransport: Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPResponse)
 }
 
+/// 流式响应句柄：状态码/响应头先回来，正文按数据块异步到达。
+public struct HTTPStreamResponse: Sendable {
+    public let statusCode: Int
+    public let headers: [String: String]
+    public let chunks: AsyncThrowingStream<Data, Error>
+
+    public init(
+        statusCode: Int,
+        headers: [String: String] = [:],
+        chunks: AsyncThrowingStream<Data, Error>
+    ) {
+        self.statusCode = statusCode
+        self.headers = headers.reduce(into: [String: String]()) { result, pair in
+            result[pair.key.lowercased()] = pair.value
+        }
+        self.chunks = chunks
+    }
+
+    public func header(_ name: String) -> String? {
+        headers[name.lowercased()]
+    }
+}
+
+/// 可选的流式传输能力；未实现它的传输回退到一次性 `send`（由 `OpenAICompatibleClient` 自动退化为非流式）。
+public protocol HTTPStreamingTransport: HTTPTransport {
+    func openStream(_ request: URLRequest) async throws -> HTTPStreamResponse
+}
+
 /// 默认网络传输：不使用 Cookie、不落缓存，只按请求超时；不配置 ATS 例外。
 public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
     private let session: URLSession
@@ -49,6 +77,46 @@ public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
             }
         }
         return (data, HTTPResponse(statusCode: http.statusCode, headers: headers))
+    }
+}
+
+extension URLSessionHTTPTransport: HTTPStreamingTransport {
+    public func openStream(_ request: URLRequest) async throws -> HTTPStreamResponse {
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        var headers: [String: String] = [:]
+        for (key, value) in http.allHeaderFields {
+            if let keyString = key as? String, let valueString = value as? String {
+                headers[keyString] = valueString
+            }
+        }
+        let chunks = AsyncThrowingStream<Data, Error> { continuation in
+            let task = Task {
+                do {
+                    var buffer = Data()
+                    buffer.reserveCapacity(4096)
+                    for try await byte in bytes {
+                        buffer.append(byte)
+                        if buffer.count >= 4096 {
+                            continuation.yield(buffer)
+                            buffer.removeAll(keepingCapacity: true)
+                        }
+                    }
+                    if !buffer.isEmpty {
+                        continuation.yield(buffer)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable _ in
+                task.cancel()
+            }
+        }
+        return HTTPStreamResponse(statusCode: http.statusCode, headers: headers, chunks: chunks)
     }
 }
 
@@ -182,6 +250,155 @@ public actor OpenAICompatibleClient: ModelClient {
         }
     }
 
+    /// 流式补全：请求体带 `stream: true`，按 SSE 增量回调正文；传输不支持流式时自动回退一次性 `complete`。
+    public func completeStreaming(
+        _ request: CompletionRequest,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> CompletionReply {
+        guard let streamingTransport = transport as? any HTTPStreamingTransport else {
+            let reply = try await complete(request)
+            await onDelta(reply.content)
+            return reply
+        }
+        try Self.throwIfCancelled()
+
+        guard let rawKey = try keyStore.apiKey(for: profile.keychainAccount)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawKey.isEmpty else {
+            throw ModelClientError.missingAPIKey(account: profile.keychainAccount)
+        }
+
+        let endpoint = try endpointURL()
+        let includeThinking = profile.thinkingParameter == .deepSeekDisabledV1
+            && profile.reasoning == .off
+            && !thinkingFallbackDisabled
+        let body = try makeStreamingBody(request, includeThinking: includeThinking)
+        var urlRequest = URLRequest(
+            url: endpoint,
+            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+            timeoutInterval: profile.limits.timeout
+        )
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        urlRequest.setValue("Bearer \(rawKey)", forHTTPHeaderField: "Authorization")
+        urlRequest.httpBody = body
+
+        DiagnosticLog.info(
+            "model",
+            "stream request endpoint=\(endpoint.absoluteString) model=\(profile.modelID) image=\(request.image != nil) maxTokens=\(request.maxOutputTokens) json=\(request.requiresJSONObject && profile.capabilities.jsonObjectMode) thinking=\(includeThinking)"
+        )
+
+        let streamResponse: HTTPStreamResponse
+        do {
+            streamResponse = try await streamingTransport.openStream(urlRequest)
+        } catch is CancellationError {
+            throw ModelClientError.cancelled
+        } catch let error as URLError {
+            let mapped = Self.mapURLError(error)
+            DiagnosticLog.error("model", "stream 网络错误 code=\(error.code.rawValue)：\(mapped.localizedDescription)")
+            throw mapped
+        } catch {
+            if Task.isCancelled { throw ModelClientError.cancelled }
+            DiagnosticLog.error("model", "stream 传输层错误：\(type(of: error))")
+            throw ModelClientError.network("传输层错误（\(type(of: error))）")
+        }
+
+        try Self.throwIfCancelled()
+        let statusCode = streamResponse.statusCode
+        guard (200..<300).contains(statusCode) else {
+            // 非 2xx 交回非流式路径，复用它已有的鉴权/限流/思考字段降级与重试逻辑。
+            DiagnosticLog.warn("model", "stream status=\(statusCode)，回退非流式请求")
+            let reply = try await complete(request)
+            await onDelta(reply.content)
+            return reply
+        }
+
+        var state = SSEStreamState()
+        var buffer = Data()
+        var rawBody = Data()
+
+        do {
+            for try await chunk in streamResponse.chunks {
+                try Self.throwIfCancelled()
+                buffer.append(chunk)
+                rawBody.append(chunk)
+                while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer.subdata(in: buffer.startIndex..<newlineIndex)
+                    buffer.removeSubrange(buffer.startIndex...newlineIndex)
+                    if let delta = try Self.consumeSSELine(lineData, state: &state) {
+                        await onDelta(delta)
+                    }
+                }
+            }
+            if !buffer.isEmpty, let delta = try Self.consumeSSELine(buffer, state: &state) {
+                await onDelta(delta)
+            }
+        } catch is CancellationError {
+            throw ModelClientError.cancelled
+        } catch let error as ModelClientError {
+            throw error
+        } catch let error as URLError {
+            throw Self.mapURLError(error)
+        } catch {
+            if Task.isCancelled { throw ModelClientError.cancelled }
+            throw ModelClientError.network("流式读取失败（\(type(of: error))）")
+        }
+
+        try Self.throwIfCancelled()
+
+        if !state.sawSSE {
+            // 网关忽略 stream，直接返回普通 JSON 响应。
+            let reply = try Self.parseReply(rawBody)
+            await onDelta(reply.content)
+            return reply
+        }
+
+        guard !state.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ModelClientError.emptyResponse
+        }
+        DiagnosticLog.info(
+            "model",
+            "stream done chars=\(state.content.count) usage=\(state.usage?.totalTokens ?? 0) finish=\(state.finishReason ?? "nil")"
+        )
+        return CompletionReply(content: state.content, usage: state.usage, finishReason: state.finishReason)
+    }
+
+    /// 解析一行 SSE `data:` 负载并更新累积状态；返回本次新增正文片段（没有新文本时为 nil）。
+    private static func consumeSSELine(_ lineData: Data, state: inout SSEStreamState) throws -> String? {
+        guard let line = String(data: lineData, encoding: .utf8) else { return nil }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("data:") else { return nil }
+        state.sawSSE = true
+        let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        if payload.isEmpty || payload == "[DONE]" { return nil }
+        guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else {
+            // 单行内容异常时忽略；最终以拼接后的完整文本由计划解码器严格校验。
+            return nil
+        }
+        if let errorObject = object["error"] as? [String: Any] {
+            let message = sanitizeSnippet(errorObject["message"] as? String ?? "")
+            throw ModelClientError.invalidResponse(message.isEmpty ? "流式响应返回 error 字段" : message)
+        }
+        if let chunkUsage = parseUsage(object["usage"]) {
+            state.usage = chunkUsage
+        }
+        guard let choices = object["choices"] as? [Any],
+              let first = choices.first as? [String: Any] else {
+            return nil
+        }
+        if let reason = first["finish_reason"] as? String {
+            state.finishReason = reason
+        }
+        guard let deltaObject = first["delta"] as? [String: Any],
+              let delta = extractDeltaContent(deltaObject["content"]),
+              !delta.isEmpty else {
+            return nil
+        }
+        state.content += delta
+        return delta
+    }
+
     // MARK: - Endpoint
 
     private func endpointURL() throws -> URL {
@@ -270,6 +487,18 @@ public actor OpenAICompatibleClient: ModelClient {
         )
     }
 
+    private func makeStreamingBody(_ request: CompletionRequest, includeThinking: Bool) throws -> Data {
+        let base = try makeBody(request, includeThinking: includeThinking)
+        guard var object = try JSONSerialization.jsonObject(with: base) as? [String: Any] else {
+            throw ModelClientError.invalidRequest(status: 0, message: "无法构造流式请求体")
+        }
+        object["stream"] = true
+        return try JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )
+    }
+
     // MARK: - Retry helpers
 
     private func retryDelay(retryIndex: Int, retryAfter: Double?) -> TimeInterval? {
@@ -326,6 +555,26 @@ public actor OpenAICompatibleClient: ModelClient {
         let usage = parseUsage(root["usage"])
         let finishReason = first["finish_reason"] as? String
         return CompletionReply(content: content, usage: usage, finishReason: finishReason)
+    }
+
+    private static func extractDeltaContent(_ value: Any?) -> String? {
+        if value == nil || value is NSNull {
+            return nil
+        }
+        if let string = value as? String {
+            return string
+        }
+        if let parts = value as? [Any] {
+            var collected = ""
+            for part in parts {
+                guard let dictionary = part as? [String: Any] else { continue }
+                if let text = dictionary["text"] as? String {
+                    collected += text
+                }
+            }
+            return collected
+        }
+        return nil
     }
 
     private static func extractContent(_ value: Any?) throws -> String {
@@ -427,4 +676,12 @@ public actor OpenAICompatibleClient: ModelClient {
             throw ModelClientError.cancelled
         }
     }
+}
+
+/// 流式响应解析过程中的可变累积状态。
+private struct SSEStreamState {
+    var content = ""
+    var usage: TokenUsage?
+    var finishReason: String?
+    var sawSSE = false
 }

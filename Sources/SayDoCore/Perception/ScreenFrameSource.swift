@@ -24,8 +24,30 @@ public enum FrameCaptureError: Error, Equatable, LocalizedError, Sendable {
     }
 }
 
+/// 动作执行后等待画面变化的结果：用于区分“画面已变化”“超时未变化”和“实现不支持等待”。
+public enum FrameChangeOutcome: Sendable, Equatable {
+    case changed(FrameSnapshot)
+    case unchanged
+    case unsupported
+}
+
 public protocol FrameProviding: Sendable {
     func capture() async throws -> FrameSnapshot
+    /// 动作执行后等待画面相对 `baseline` 发生变化；返回变化后的帧供下一步直接复用。
+    func waitForChange(from baseline: FrameSnapshot, timeoutMs: Int, pollMs: Int) async -> FrameChangeOutcome
+    /// 最近截取过的画面（旧→新）；用于诊断与变化判断，默认不提供。
+    func recentFrames(limit: Int) async -> [FrameSnapshot]
+}
+
+public extension FrameProviding {
+    /// 默认不额外采屏：按需截图型实现（含测试替身）沿用调用方的原节奏。
+    func waitForChange(from baseline: FrameSnapshot, timeoutMs: Int, pollMs: Int) async -> FrameChangeOutcome {
+        .unsupported
+    }
+
+    func recentFrames(limit: Int) async -> [FrameSnapshot] {
+        []
+    }
 }
 
 /// 单帧采集：ScreenCaptureKit 截取“正在操作的显示器”
@@ -35,6 +57,8 @@ public actor ScreenFrameSource: FrameProviding {
     private let maxSide: Int
     private let jpegQuality: Double
     private var sequence: UInt64 = 0
+    /// 最近变化过的画面（含沉降轮询帧），变化门控与诊断复用。
+    private var ring = FrameRing(capacity: 8)
 
     public init(maxSide: Int = 1440, jpegQuality: Double = 0.72) {
         self.maxSide = max(256, min(4096, maxSide))
@@ -120,12 +144,38 @@ public actor ScreenFrameSource: FrameProviding {
         }
 
         sequence &+= 1
-        return FrameSnapshot(
+        let snapshot = FrameSnapshot(
             sequence: sequence,
             capturedAt: Date(),
             imageData: jpegData,
             geometry: geometry
         )
+        ring.record(snapshot)
+        return snapshot
+    }
+
+    /// 最近变化过的画面（旧→新），供诊断与复用判断。
+    public func recentFrames(limit: Int = 8) -> [FrameSnapshot] {
+        ring.recentFrames(limit: limit)
+    }
+
+    /// 动作后轮询截图：画面指纹与动作前不同即返回新帧，超时返回 `.unchanged`。
+    /// 用于替代固定等待，既让快应用尽早继续，也让慢应用有足够时间刷新。
+    public func waitForChange(from baseline: FrameSnapshot, timeoutMs: Int, pollMs: Int) async -> FrameChangeOutcome {
+        guard timeoutMs > 0 else { return .unsupported }
+        let baselineDigest = FrameFingerprint.digest(of: baseline.imageData)
+        let intervalMs = max(10, min(pollMs, 1000))
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        while Date() < deadline {
+            if Task.isCancelled { return .unchanged }
+            try? await Task.sleep(nanoseconds: UInt64(intervalMs) * 1_000_000)
+            if Task.isCancelled { return .unchanged }
+            guard let candidate = try? await capture() else { continue }
+            if FrameFingerprint.digest(of: candidate.imageData) != baselineDigest {
+                return .changed(candidate)
+            }
+        }
+        return .unchanged
     }
 
     private static func encodeJPEG(_ image: CGImage, quality: Double) throws -> Data {

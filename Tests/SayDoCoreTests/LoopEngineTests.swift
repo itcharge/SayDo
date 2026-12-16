@@ -38,6 +38,32 @@ private actor BlockingModelClient: ModelClient {
     func recordedRequestCount() -> Int { requestCount }
 }
 
+private actor SettlingFrameSource: FrameProviding {
+    private let frames: [FrameSnapshot]
+    private let outcome: FrameChangeOutcome
+    private(set) var captureCount = 0
+    private(set) var waitCalls: [(timeoutMs: Int, pollMs: Int)] = []
+
+    init(frames: [FrameSnapshot], outcome: FrameChangeOutcome) {
+        self.frames = frames
+        self.outcome = outcome
+    }
+
+    func capture() async throws -> FrameSnapshot {
+        let index = captureCount
+        captureCount += 1
+        return frames[min(index, frames.count - 1)]
+    }
+
+    func waitForChange(from baseline: FrameSnapshot, timeoutMs: Int, pollMs: Int) async -> FrameChangeOutcome {
+        waitCalls.append((timeoutMs, pollMs))
+        return outcome
+    }
+
+    func recordedWaitCalls() -> [(timeoutMs: Int, pollMs: Int)] { waitCalls }
+    func recordedCaptureCount() -> Int { captureCount }
+}
+
 @Suite("运行状态机")
 struct LoopEngineTests {
     private let instruction = "在文本编辑里输入 hello"
@@ -469,6 +495,215 @@ struct LoopEngineTests {
         #expect(await client.remainingCount() == 1)
     }
 
+    @Test("动作后等待画面变化，变化帧直接复用为下一步输入，不多采一次")
+    func settleWaitsForChangeAndReusesChangedFrame() async throws {
+        let frame1 = testFrame(sequence: 1, imageData: Data([0xFF, 0xD8, 0xFF, 0x01, 0xD9]))
+        let changedFrame = testFrame(sequence: 2, imageData: Data([0xFF, 0xD8, 0xFF, 0x02, 0xD9]))
+        let frames = SettlingFrameSource(frames: [frame1, changedFrame], outcome: .changed(changedFrame))
+        let executor = RecordingExecutor()
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(actions: #"{"op":"tap","x":500,"y":500}"#),
+            doneJSON("完成"),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor)
+
+        let outcome = await engine.run(
+            runID: "run-settle",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 4, settleTimeoutMs: 600, settlePollMs: 50),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "完成"))
+        #expect(outcome.steps == 2)
+        #expect(await executor.recordedActions() == [.tap(x: 500, y: 500, button: .left, count: 1)])
+        let waitCalls = await frames.recordedWaitCalls()
+        #expect(waitCalls.count == 1)
+        #expect(waitCalls.first?.timeoutMs == 600)
+        #expect(waitCalls.first?.pollMs == 50)
+        #expect(await frames.recordedCaptureCount() == 1, "变化帧已复用，第二步不应再调用 capture()")
+        #expect(await client.recordedRequests().count == 2)
+    }
+
+    @Test("完成校验未通过：原因写回历史并继续，第二次校验通过才完成")
+    func completionVerifierRejectsThenAccepts() async throws {
+        let frames = ScriptedFrameSource(frames: [
+            testFrame(sequence: 1, imageData: Data([0xFF, 0xD8, 0xFF, 0x31, 0xD9])),
+            testFrame(sequence: 2, imageData: Data([0xFF, 0xD8, 0xFF, 0x32, 0xD9])),
+        ])
+        let executor = RecordingExecutor()
+        let verifier = ScriptedCompletionVerifier([
+            .incomplete(reason: "输入框里还没有 hello"),
+            .complete(confidence: 0.92, reason: "文稿窗口显示 hello"),
+        ])
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(actions: #"{"op":"type","text":"hello"},{"op":"done"}"#, summary: "已输入 hello"),
+            validPlanJSON(actions: #"{"op":"type","text":"hello"},{"op":"done"}"#, summary: "已输入 hello"),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor, completionVerifier: verifier)
+
+        let outcome = await engine.run(
+            runID: "run-verify-retry",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 5),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "已输入 hello"))
+        #expect(outcome.steps == 2)
+        #expect(outcome.planCount == 2)
+        #expect(outcome.executedActions == 2)
+        #expect(await verifier.callCount() == 2)
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 2)
+        #expect(requests[1].userText.contains("完成校验未通过"))
+        #expect(requests[1].userText.contains("输入框里还没有 hello"))
+        let calls = await verifier.recordedCalls()
+        #expect(calls.first?.instruction == instruction)
+        #expect(calls.first?.summary == "已输入 hello")
+    }
+
+    @Test("完成校验连续两次未通过：停止且不报完成")
+    func completionVerifierRejectsTwiceStops() async throws {
+        let frames = ScriptedFrameSource(frames: [
+            testFrame(sequence: 1, imageData: Data([0xFF, 0xD8, 0xFF, 0x41, 0xD9])),
+            testFrame(sequence: 2, imageData: Data([0xFF, 0xD8, 0xFF, 0x42, 0xD9])),
+        ])
+        let executor = RecordingExecutor()
+        let verifier = ScriptedCompletionVerifier([
+            .incomplete(reason: "屏幕还停在首页"),
+            .incomplete(reason: "仍看不到输入结果"),
+        ])
+        let plan = validPlanJSON(actions: #"{"op":"type","text":"hello"},{"op":"done"}"#, summary: "已输入 hello")
+        let client = ReplayModelClient(scriptedJSON: [plan, plan])
+        let engine = LoopEngine(frameSource: frames, executor: executor, completionVerifier: verifier)
+
+        let outcome = await engine.run(
+            runID: "run-verify-fail",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 6),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        if case .failed(let message) = outcome.status {
+            #expect(message.contains("独立校验未通过"))
+            #expect(message.contains("仍看不到输入结果"))
+        } else {
+            Issue.record("连续校验失败应停止，实际：\(outcome.status)")
+        }
+        #expect(outcome.steps == 2)
+        #expect(outcome.executedActions == 2)
+        #expect(await verifier.callCount() == 2)
+        #expect(await client.recordedRequests().count == 2)
+    }
+
+    @Test("完成校验不可用：按已完成处理，不因校验故障误判任务失败")
+    func completionVerifierUnavailableAcceptsDone() async throws {
+        let frames = ScriptedFrameSource(frames: [testFrame()])
+        let executor = RecordingExecutor()
+        let verifier = ScriptedCompletionVerifier([.unavailable(reason: "校验请求超时")])
+        let client = ReplayModelClient(scriptedJSON: [doneJSON("页面已打开")])
+        let engine = LoopEngine(frameSource: frames, executor: executor, completionVerifier: verifier)
+
+        let outcome = await engine.run(
+            runID: "run-verify-unavailable",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 4),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "页面已打开"))
+        #expect(outcome.steps == 1)
+        #expect(outcome.executedActions == 0)
+        #expect(await verifier.callCount() == 1)
+    }
+
+    @Test("最后动作后画面无可见变化：首次拒绝 done，再次仍无变化则停止，不调用校验器")
+    func doneRejectedWhenLastActionChangedNothing() async throws {
+        let frames = SettlingFrameSource(
+            frames: [
+                testFrame(sequence: 1, imageData: Data([0xFF, 0xD8, 0xFF, 0x51, 0xD9])),
+                testFrame(sequence: 2, imageData: Data([0xFF, 0xD8, 0xFF, 0x52, 0xD9])),
+            ],
+            outcome: .unchanged
+        )
+        let executor = RecordingExecutor()
+        let verifier = ScriptedCompletionVerifier([.complete(confidence: 0.99, reason: "不应调用")])
+        let plan = validPlanJSON(actions: #"{"op":"tap","x":300,"y":300},{"op":"done"}"#, summary: "已点击保存")
+        let client = ReplayModelClient(scriptedJSON: [plan, plan])
+        let engine = LoopEngine(frameSource: frames, executor: executor, completionVerifier: verifier)
+
+        let outcome = await engine.run(
+            runID: "run-done-no-change",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 6),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        if case .failed(let message) = outcome.status {
+            #expect(message.contains("没有任何可见变化"))
+        } else {
+            Issue.record("最后动作无画面变化时不应报完成，实际：\(outcome.status)")
+        }
+        #expect(outcome.steps == 2)
+        #expect(outcome.planCount == 2)
+        #expect(outcome.executedActions == 2)
+        #expect(await verifier.callCount() == 0, "画面无变化应在独立校验之前拒绝 done")
+        let requests = await client.recordedRequests()
+        #expect(requests[1].userText.contains("done 被拒绝"))
+        #expect(await frames.recordedWaitCalls().count == 2)
+    }
+
+    @Test("策略地板接入窗口元素：点击清单里的删除按钮，自动模式也请求确认")
+    func elementRiskFloorTriggersApprovalThroughEngine() async throws {
+        let frames = ScriptedFrameSource(frames: [testFrame()])
+        let executor = RecordingExecutor()
+        let approver = ScriptedApprover([.deny])
+        let provider = StaticWindowElementProvider(list: [
+            .init(role: "AXButton", label: "删除", isTextInput: false, normalizedX: 500, normalizedY: 500),
+        ])
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(actions: #"{"op":"tap","x":500,"y":500},{"op":"done"}"#, summary: "已删除"),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor, elementProvider: provider)
+
+        let outcome = await engine.run(
+            runID: "run-element-floor",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto),
+            approver: approver,
+            onEvent: { _ in }
+        )
+
+        if case .cancelled = outcome.status {
+            // 预期：被用户拒绝
+        } else {
+            Issue.record("危险控件点击应先请求确认，实际：\(outcome.status)")
+        }
+        #expect(await approver.requestedCount() == 1)
+        let requests = await approver.recordedRequests()
+        #expect(requests.first?.presentation.review.actions.first?.risk == .l2)
+        #expect(requests.first?.presentation.review.taskRisk == .l0)
+        #expect(await executor.recordedActions().isEmpty)
+    }
+
     @Test("取消让 epoch 失效：模型返回的计划不再执行")
     func cancellingDuringPlanningPreventsExecution() async throws {
         let blocking = BlockingModelClient()
@@ -582,13 +817,17 @@ struct LoopEngineTests {
         } else {
             Issue.record("应当因重复计划停止，实际：\(outcome.status)")
         }
-        #expect(outcome.steps == 2)
-        #expect(outcome.planCount == 2)
+        #expect(outcome.steps == 3)
+        #expect(outcome.planCount == 3)
         #expect(outcome.executedActions == 1)
         #expect(await approver.requestedCount() == 1)
-        #expect(await frames.recordedCaptureCount() == 2)
+        #expect(await frames.recordedCaptureCount() == 3)
         #expect(await executor.recordedActions() == [.tap(x: 100, y: 100, button: .left, count: 1)])
-        #expect(await client.remainingCount() == 1)
+        #expect(await client.remainingCount() == 0)
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 3)
+        #expect(requests[2].userText.contains("已跳过这次执行"), "首次重复应先反馈给模型再给一次机会")
+        #expect(requests[2].userText.contains("点击 (100, 100)"))
     }
 
     @Test("画面连续未变化时第三步不再请求确认并停止")
@@ -663,13 +902,16 @@ struct LoopEngineTests {
         } else {
             Issue.record("应当因相同计划重复停止，实际：\(outcome.status)")
         }
-        #expect(outcome.steps == 3)
-        #expect(outcome.planCount == 3)
+        #expect(outcome.steps == 4)
+        #expect(outcome.planCount == 4)
         #expect(outcome.executedActions == 2)
         #expect(await approver.requestedCount() == 2)
-        #expect(await frames.recordedCaptureCount() == 3)
+        #expect(await frames.recordedCaptureCount() == 4)
         #expect(await executor.recordedActions().count == 2)
-        #expect(await client.remainingCount() == 1)
+        #expect(await client.remainingCount() == 0)
+        let requests = await client.recordedRequests()
+        #expect(requests[3].userText.contains("已跳过这次执行"))
+        #expect(requests[3].userText.contains("换一种不同的方法"))
     }
 
     @Test("画面确实变化时重置未变化计数，重复同一计划仍可继续")
@@ -862,9 +1104,12 @@ struct LoopEngineTests {
         } else {
             Issue.record("应当在重复失败计划时停止，实际：\(outcome.status)")
         }
-        #expect(outcome.steps == 3)
-        #expect(outcome.planCount == 3)
-        #expect(await executor.recordedActions().count == 2, "第 3 次相同失败计划应在执行前被防空转拦住")
+        #expect(outcome.steps == 4)
+        #expect(outcome.planCount == 4)
+        #expect(await executor.recordedActions().count == 2, "第 3 次相同失败计划应先被反馈并跳过执行，第 4 次才停止")
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 4)
+        #expect(requests[3].userText.contains("已跳过这次执行"))
     }
 
     @Test("目标应用无响应：立即停止并说明原因，不交给模型继续空转")
@@ -1007,5 +1252,205 @@ struct LoopEngineTests {
         #expect(outcome.planCount == 3)
         #expect(outcome.executedActions == 0)
         #expect(await client.recordedRequests().count == 3)
+    }
+
+    @Test("自动模式命令级确认：只对危险动作请求确认，安全动作直接执行")
+    func autoModeCommandLevelConfirmsOnlyRiskyAction() async throws {
+        let frames = ScriptedFrameSource(frames: [testFrame()])
+        let executor = RecordingExecutor()
+        let approver = ScriptedApprover([.allowOnce])
+        let provider = StaticWindowElementProvider(list: [
+            .init(role: "AXButton", label: "删除", isTextInput: false, normalizedX: 500, normalizedY: 500),
+        ])
+        let trace = MemoryTraceSink()
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(
+                actions: #"{"op":"tap","x":200,"y":200},{"op":"tap","x":500,"y":500},{"op":"done"}"#,
+                summary: "已删除"
+            ),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor, trace: trace, elementProvider: provider)
+
+        let outcome = await engine.run(
+            runID: "run-command-allow",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto),
+            approver: approver,
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "已删除"))
+        #expect(outcome.executedActions == 2)
+        #expect(await executor.recordedActions() == [
+            .tap(x: 200, y: 200, button: .left, count: 1),
+            .tap(x: 500, y: 500, button: .left, count: 1),
+        ])
+        #expect(await approver.requestedCount() == 1)
+        let requests = await approver.recordedRequests()
+        let presentation = try #require(requests.first?.presentation)
+        #expect(presentation.approvalIndexes == [1])
+        #expect(presentation.isScopedApproval == true)
+        #expect(presentation.approvalSummaries == ["点击 (500, 500)"])
+        #expect(presentation.approvalActions.map(\.index) == [1])
+        #expect(presentation.review.actions.count == 3, "展示范围收窄不应丢掉完整计划审查结果")
+        #expect(presentation.review.requiresApproval == true)
+        let approvalRecords = await trace.recordedRecords().filter { $0.kind == .approval }
+        #expect(approvalRecords.first?.detail?.contains("scope=action:2") == true)
+    }
+
+    @Test("自动模式命令级确认：拒绝危险动作时前面的安全动作已执行，后续不再执行")
+    func autoModeCommandLevelDenialStopsAfterSafePrefix() async throws {
+        let frames = ScriptedFrameSource(frames: [testFrame()])
+        let executor = RecordingExecutor()
+        let approver = ScriptedApprover([.deny])
+        let provider = StaticWindowElementProvider(list: [
+            .init(role: "AXButton", label: "删除", isTextInput: false, normalizedX: 500, normalizedY: 500),
+        ])
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(
+                actions: #"{"op":"tap","x":200,"y":200},{"op":"tap","x":500,"y":500},{"op":"done"}"#,
+                summary: "已删除"
+            ),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor, elementProvider: provider)
+
+        let outcome = await engine.run(
+            runID: "run-command-deny",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto),
+            approver: approver,
+            onEvent: { _ in }
+        )
+
+        if case .cancelled(let reason) = outcome.status {
+            #expect(reason.contains("第 2 个动作"))
+            #expect(reason.contains("点击 (500, 500)"))
+        } else {
+            Issue.record("拒绝危险动作后应停止，实际：\(outcome.status)")
+        }
+        #expect(outcome.executedActions == 1)
+        #expect(await executor.recordedActions() == [.tap(x: 200, y: 200, button: .left, count: 1)])
+        #expect(await approver.requestedCount() == 1)
+        let requests = await approver.recordedRequests()
+        #expect(requests.first?.presentation.approvalIndexes == [1])
+        #expect(requests.first?.presentation.approvalSummaries == ["点击 (500, 500)"])
+    }
+
+    @Test("自动模式命令级确认：同一计划里的多个危险动作逐个询问")
+    func autoModeCommandLevelConfirmsEachRiskyAction() async throws {
+        let frames = ScriptedFrameSource(frames: [testFrame()])
+        let executor = RecordingExecutor()
+        let approver = ScriptedApprover([.allowOnce, .allowOnce])
+        let provider = StaticWindowElementProvider(list: [
+            .init(role: "AXButton", label: "删除", isTextInput: false, normalizedX: 500, normalizedY: 500),
+            .init(role: "AXButton", label: "发送", isTextInput: false, normalizedX: 700, normalizedY: 700),
+        ])
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(
+                actions: #"{"op":"tap","x":500,"y":500},{"op":"tap","x":200,"y":200},{"op":"tap","x":700,"y":700},{"op":"done"}"#,
+                summary: "完成"
+            ),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor, elementProvider: provider)
+
+        let outcome = await engine.run(
+            runID: "run-command-multi",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto),
+            approver: approver,
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "完成"))
+        #expect(outcome.executedActions == 3)
+        let requests = await approver.recordedRequests()
+        #expect(requests.count == 2)
+        #expect(requests[0].presentation.approvalIndexes == [0])
+        #expect(requests[0].presentation.approvalSummaries == ["点击 (500, 500)"])
+        #expect(requests[1].presentation.approvalIndexes == [2])
+        #expect(requests[1].presentation.approvalSummaries == ["点击 (700, 700)"])
+    }
+
+    @Test("自动模式：风险只来自模型自评/计划语义时仍整份计划一次确认")
+    func autoModePlanLevelRiskFallbackUsesSingleApproval() async throws {
+        let frames = ScriptedFrameSource(frames: [testFrame()])
+        let executor = RecordingExecutor()
+        let approver = ScriptedApprover([.allowOnce])
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(
+                actions: #"{"op":"tap","x":200,"y":200},{"op":"tap","x":300,"y":300},{"op":"done"}"#,
+                summary: "完成",
+                note: "点击发送按钮提交表单",
+                risk: 2
+            ),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor)
+
+        let outcome = await engine.run(
+            runID: "run-plan-fallback",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto),
+            approver: approver,
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "完成"))
+        #expect(outcome.executedActions == 2)
+        #expect(await approver.requestedCount() == 1)
+        let requests = await approver.recordedRequests()
+        let presentation = try #require(requests.first?.presentation)
+        #expect(presentation.approvalIndexes == nil)
+        #expect(presentation.isScopedApproval == false)
+        #expect(presentation.approvalSummaries == ["点击 (200, 200)", "点击 (300, 300)"])
+        #expect(presentation.review.planRisk == .l2)
+    }
+
+    @Test("流式逐动作计划 + 命令级确认：流式安全门预评估后仍只对危险动作确认")
+    func streamingPlanWorksWithCommandLevelApproval() async throws {
+        var profile = testReplayProfile()
+        profile.capabilities.streaming = true
+        let frames = ScriptedFrameSource(frames: [testFrame()])
+        let executor = RecordingExecutor()
+        let approver = ScriptedApprover([.allowOnce])
+        let provider = StaticWindowElementProvider(list: [
+            .init(role: "AXButton", label: "删除", isTextInput: false, normalizedX: 500, normalizedY: 500),
+        ])
+        let client = ChunkedReplayModelClient(scriptedJSON: [
+            validPlanJSON(
+                actions: #"{"op":"tap","x":200,"y":200},{"op":"tap","x":500,"y":500},{"op":"done"}"#,
+                summary: "已删除"
+            ),
+        ], chunkSize: 7)
+        let engine = LoopEngine(frameSource: frames, executor: executor, elementProvider: provider)
+
+        let outcome = await engine.run(
+            runID: "run-stream-command",
+            instruction: instruction,
+            profile: profile,
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto),
+            approver: approver,
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "已删除"))
+        #expect(outcome.executedActions == 2)
+        #expect(await executor.recordedActions() == [
+            .tap(x: 200, y: 200, button: .left, count: 1),
+            .tap(x: 500, y: 500, button: .left, count: 1),
+        ])
+        #expect(await approver.requestedCount() == 1)
+        let requests = await approver.recordedRequests()
+        #expect(requests.first?.presentation.approvalIndexes == [1])
+        #expect(requests.first?.presentation.approvalSummaries == ["点击 (500, 500)"])
+        #expect(await client.recordedRequests().count == 1)
     }
 }

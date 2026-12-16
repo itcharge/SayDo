@@ -12,7 +12,7 @@ public extension ModelProfile {
             baseURL: builtInURL("https://api.deepseek.com"),
             modelID: "deepseek-flash",
             keychainAccount: "deepseek-flash",
-            capabilities: ModelCapabilities(vision: true, jsonObjectMode: true),
+            capabilities: ModelCapabilities(vision: true, jsonObjectMode: true, streaming: true),
             imagePolicy: ImagePolicy(maxSide: 1440, jpegQuality: 0.72, detail: .high),
             reasoning: .off,
             thinkingParameter: .deepSeekDisabledV1,

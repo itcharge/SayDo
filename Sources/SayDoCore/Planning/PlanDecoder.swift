@@ -132,7 +132,8 @@ public struct PlanDecoder: Sendable {
         return ProposedPlan(version: version, note: note, risk: risk, actions: actions, summary: summary)
     }
 
-    private func decodeAction(
+    /// 解码单个动作对象（供流式提前提取与完整计划解码共用，规则保持一致）。
+    func decodeAction(
         op: String,
         dictionary: [String: Any],
         index: Int

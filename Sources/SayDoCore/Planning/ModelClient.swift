@@ -66,6 +66,22 @@ public struct CompletionReply: Sendable, Equatable {
 /// 模型传输边界：只负责把一次补全请求送到某个模型并拿回文本，不参与动作策略。
 public protocol ModelClient: Sendable {
     func complete(_ request: CompletionRequest) async throws -> CompletionReply
+    /// 流式接收回复文本增量并返回完整回复；不支持流式的实现默认退化为一次性 `complete`。
+    func completeStreaming(
+        _ request: CompletionRequest,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> CompletionReply
+}
+
+public extension ModelClient {
+    func completeStreaming(
+        _ request: CompletionRequest,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> CompletionReply {
+        let reply = try await complete(request)
+        await onDelta(reply.content)
+        return reply
+    }
 }
 
 public enum ModelClientError: Error, Equatable, LocalizedError, Sendable {

@@ -510,3 +510,214 @@ struct APIKeyStoreTests {
         }
     }
 }
+
+private final class StubStreamingTransport: HTTPStreamingTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let statusCode: Int
+    private let headers: [String: String]
+    private let chunks: [Data]
+    private let responseBody: Data
+    private var recordedRequests: [URLRequest] = []
+
+    init(
+        statusCode: Int = 200,
+        headers: [String: String] = ["Content-Type": "text/event-stream"],
+        chunks: [Data],
+        responseBody: String = ""
+    ) {
+        self.statusCode = statusCode
+        self.headers = headers
+        self.chunks = chunks
+        self.responseBody = Data(responseBody.utf8)
+    }
+
+    func openStream(_ request: URLRequest) async throws -> HTTPStreamResponse {
+        lock.withLock { recordedRequests.append(request) }
+        let pieces = chunks
+        let stream = AsyncThrowingStream<Data, Error> { continuation in
+            for piece in pieces {
+                continuation.yield(piece)
+            }
+            continuation.finish()
+        }
+        return HTTPStreamResponse(statusCode: statusCode, headers: headers, chunks: stream)
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPResponse) {
+        lock.withLock { recordedRequests.append(request) }
+        return (responseBody, HTTPResponse(statusCode: statusCode, headers: headers))
+    }
+
+    func requests() -> [URLRequest] {
+        lock.withLock { recordedRequests }
+    }
+}
+
+private actor DeltaRecorder {
+    private(set) var deltas: [String] = []
+
+    func record(_ delta: String) {
+        deltas.append(delta)
+    }
+
+    func recorded() -> [String] { deltas }
+}
+
+@Suite("流式客户端")
+struct StreamingClientTests {
+    private let request = CompletionRequest(
+        system: "system prompt",
+        userText: "用户任务：打开访达",
+        image: ImagePayload(jpegData: Data([0xFF, 0xD8, 0x01, 0x02]), pixelWidth: 100, pixelHeight: 50, detail: "high"),
+        requiresJSONObject: true,
+        maxOutputTokens: 512,
+        temperature: 0
+    )
+
+    private func normalBody(_ content: String) -> String {
+        let root: [String: Any] = [
+            "choices": [
+                [
+                    "message": ["role": "assistant", "content": content],
+                    "finish_reason": "stop",
+                ],
+            ],
+            "usage": ["prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: root),
+              let string = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return string
+    }
+
+    private func sseLine(
+        _ content: String?,
+        finishReason: String? = nil,
+        usage: [String: Int]? = nil
+    ) -> String {
+        var delta: [String: Any] = [:]
+        if let content {
+            delta["content"] = content
+        }
+        var choice: [String: Any] = ["delta": delta]
+        if let finishReason {
+            choice["finish_reason"] = finishReason
+        }
+        var root: [String: Any] = ["choices": [choice]]
+        if let usage {
+            root["usage"] = usage
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: root),
+              let line = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return "data: \(line)\n\n"
+    }
+
+    @Test("SSE 流式增量拼接正文并按片段回调，请求体带 stream=true")
+    func streamsSSEChunksAndCallbacks() async throws {
+        let json = "{\"version\":1,\"actions\":[{\"op\":\"done\"}],\"summary\":\"完成\"}"
+        let full = sseLine("{\"version\":1,")
+            + sseLine("\"actions\":[{\"op\":\"done\"}],\"summary\":\"完成\"}")
+            + sseLine(nil, finishReason: "stop", usage: ["prompt_tokens": 11, "completion_tokens": 22, "total_tokens": 33])
+            + "data: [DONE]\n\n"
+        // 按原始字节任意切片，验证跨行、跨多字节字符边界也能正确拼接。
+        let bytes = Array(full.utf8)
+        let chunkSize = 17
+        let chunks = stride(from: 0, to: bytes.count, by: chunkSize).map { offset in
+            Data(bytes[offset..<min(offset + chunkSize, bytes.count)])
+        }
+        let transport = StubStreamingTransport(chunks: chunks)
+        let client = OpenAICompatibleClient(
+            profile: testDeepSeekProfile(),
+            keyStore: InMemoryAPIKeyStore(["deepseek-flash": "fixture-api-key-a"]),
+            transport: transport,
+            sleeper: { _ in }
+        )
+        let recorder = DeltaRecorder()
+
+        let reply = try await client.completeStreaming(request) { delta in
+            await recorder.record(delta)
+        }
+
+        #expect(reply.content == json)
+        #expect(reply.finishReason == "stop")
+        #expect(reply.usage == TokenUsage(promptTokens: 11, completionTokens: 22, totalTokens: 33))
+        let deltas = await recorder.recorded()
+        #expect(deltas.joined() == json)
+        #expect(deltas.count == 2)
+
+        let sent = try #require(transport.requests().first)
+        let body = try jsonObject(from: sent.httpBody)
+        #expect(body["stream"] as? Bool == true)
+        #expect(sent.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+        #expect(sent.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-api-key-a")
+    }
+
+    @Test("网关忽略 stream 返回普通 JSON 时仍返回完整回复并回调一次")
+    func handlesGatewayIgnoringStream() async throws {
+        let json = "{\"version\":1,\"actions\":[{\"op\":\"done\"}],\"summary\":\"完成\"}"
+        let transport = StubStreamingTransport(
+            headers: ["Content-Type": "application/json"],
+            chunks: [Data(normalBody(json).utf8)]
+        )
+        let client = OpenAICompatibleClient(
+            profile: testDeepSeekProfile(),
+            keyStore: InMemoryAPIKeyStore(["deepseek-flash": "fixture-api-key-a"]),
+            transport: transport,
+            sleeper: { _ in }
+        )
+        let recorder = DeltaRecorder()
+
+        let reply = try await client.completeStreaming(request) { delta in
+            await recorder.record(delta)
+        }
+
+        #expect(reply.content == json)
+        #expect(reply.finishReason == "stop")
+        #expect(reply.usage == TokenUsage(promptTokens: 11, completionTokens: 22, totalTokens: 33))
+        #expect(await recorder.recorded() == [json])
+    }
+
+    @Test("非流式传输自动回退 complete，请求体不带 stream 且只回调一次")
+    func fallsBackToNonStreamingTransport() async throws {
+        let json = "{\"version\":1,\"actions\":[{\"op\":\"done\"}],\"summary\":\"完成\"}"
+        let stub = StubHTTPTransport(steps: [.response(status: 200, body: normalBody(json))])
+        let client = OpenAICompatibleClient(
+            profile: testDeepSeekProfile(),
+            keyStore: InMemoryAPIKeyStore(["deepseek-flash": "fixture-api-key-a"]),
+            transport: stub,
+            sleeper: { _ in }
+        )
+        let recorder = DeltaRecorder()
+
+        let reply = try await client.completeStreaming(request) { delta in
+            await recorder.record(delta)
+        }
+
+        #expect(reply.content == json)
+        #expect(await recorder.recorded() == [json])
+        #expect(stub.requestCount() == 1)
+        let sent = try #require(stub.requests().first)
+        let body = try jsonObject(from: sent.httpBody)
+        #expect(body["stream"] == nil)
+    }
+
+    @Test("流式响应中途返回 error 对象时抛出错误")
+    func streamErrorPayloadThrows() async throws {
+        let transport = StubStreamingTransport(chunks: [
+            Data("data: {\"error\":{\"message\":\"stream failed\"}}\n\n".utf8),
+        ])
+        let client = OpenAICompatibleClient(
+            profile: testDeepSeekProfile(),
+            keyStore: InMemoryAPIKeyStore(["deepseek-flash": "fixture-api-key-a"]),
+            transport: transport,
+            sleeper: { _ in }
+        )
+
+        await #expect(throws: ModelClientError.invalidResponse("stream failed")) {
+            _ = try await client.completeStreaming(request) { _ in }
+        }
+    }
+}

@@ -13,13 +13,23 @@ public struct AXElementSummary: Sendable, Equatable {
     public let isTextInput: Bool
     public let normalizedX: Int
     public let normalizedY: Int
+    /// 该控件所在的对话框/弹层标题（最近祖先），没有则为 nil；用于判断“危险对话框里的确认按钮”。
+    public let dialogTitle: String?
 
-    public init(role: String, label: String, isTextInput: Bool, normalizedX: Int, normalizedY: Int) {
+    public init(
+        role: String,
+        label: String,
+        isTextInput: Bool,
+        normalizedX: Int,
+        normalizedY: Int,
+        dialogTitle: String? = nil
+    ) {
         self.role = role
         self.label = label
         self.isTextInput = isTextInput
         self.normalizedX = normalizedX
         self.normalizedY = normalizedY
+        self.dialogTitle = dialogTitle
     }
 }
 
@@ -60,7 +70,10 @@ public enum AccessibilityElementCollector {
     private static let maxWebClickables = 16
     private static let maxRepeatedLabelCount = 2
     private static let maxLabelCharacters = 24
+    private static let maxDialogCharacters = 80
     private static let secureSubrole = "AXSecureTextField"
+    private static let dialogRoles: Set<String> = ["AXSheet", "AXDialog", "AXAlert", "AXSystemDialog"]
+    private static let windowDialogSubroles: Set<String> = ["AXDialog", "AXSystemDialog"]
 
     @MainActor
     public static func collect(using geometry: DisplayGeometry, maxElements: Int = 30) -> [AXElementSummary] {
@@ -84,7 +97,9 @@ public enum AccessibilityElementCollector {
         let deadline = CFAbsoluteTimeGetCurrent() + traversalTimeBudget
         var visited = 0
         var collected: [Candidate] = []
-        var stack: [(element: AXUIElement, depth: Int, inWebContent: Bool)] = [(window, 0, false)]
+        var stack: [(element: AXUIElement, depth: Int, inWebContent: Bool, dialogTitle: String?)] = [
+            (window, 0, false, nil),
+        ]
 
         while let entry = stack.popLast() {
             if visited >= maxTraversalNodes || CFAbsoluteTimeGetCurrent() > deadline { break }
@@ -92,8 +107,9 @@ public enum AccessibilityElementCollector {
 
             // 先只读 role（一次 AX 调用）；非交互元素不读其他属性，控制总耗时。
             guard let role = attribute(entry.element, kAXRoleAttribute) as? String else { continue }
+            let dialogTitle = dialogContext(for: entry.element, role: role, inherited: entry.dialogTitle)
             if textInputRoles.contains(role) || clickableRoles.contains(role),
-               let summary = summarize(element: entry.element, role: role, geometry: geometry) {
+               let summary = summarize(element: entry.element, role: role, geometry: geometry, dialogTitle: dialogTitle) {
                 collected.append(Candidate(summary: summary, inWebContent: entry.inWebContent))
             }
 
@@ -103,7 +119,7 @@ public enum AccessibilityElementCollector {
                 // 页面里的搜索框、链接、按钮才是任务目标。
                 let childInWeb = entry.inWebContent || role == "AXWebArea"
                 for kid in kids.reversed() {
-                    stack.append((kid, entry.depth + 1, childInWeb))
+                    stack.append((kid, entry.depth + 1, childInWeb, dialogTitle))
                 }
             }
         }
@@ -112,7 +128,12 @@ public enum AccessibilityElementCollector {
     }
 
     /// 把单个 AX 元素整理成摘要；安全输入框、无尺寸、屏幕外或不带可读文字的控件返回 nil。
-    static func summarize(element: AXUIElement, role: String, geometry: DisplayGeometry) -> AXElementSummary? {
+    static func summarize(
+        element: AXUIElement,
+        role: String,
+        geometry: DisplayGeometry,
+        dialogTitle: String? = nil
+    ) -> AXElementSummary? {
         let isTextInput = textInputRoles.contains(role)
         if isTextInput, (attribute(element, kAXSubroleAttribute) as? String) == secureSubrole {
             return nil
@@ -146,8 +167,46 @@ public enum AccessibilityElementCollector {
             label: label,
             isTextInput: isTextInput,
             normalizedX: Int(normalized.x.rounded()),
-            normalizedY: Int(normalized.y.rounded())
+            normalizedY: Int(normalized.y.rounded()),
+            dialogTitle: dialogTitle
         )
+    }
+
+    /// 记录最近的对话框/弹层标题：弹层打开时更新上下文，普通控件继承祖先上下文。
+    private static func dialogContext(
+        for element: AXUIElement,
+        role: String,
+        inherited: String?
+    ) -> String? {
+        let isDialog: Bool
+        if dialogRoles.contains(role) {
+            isDialog = true
+        } else if role == "AXWindow" {
+            let subrole = attribute(element, kAXSubroleAttribute) as? String
+            isDialog = subrole.map(windowDialogSubroles.contains) ?? false
+        } else {
+            isDialog = false
+        }
+        guard isDialog else { return inherited }
+        let title = stringAttribute(element, kAXTitleAttribute)
+        let description = stringAttribute(element, kAXDescriptionAttribute)
+        let combined = [title, description]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let cleaned = sanitizedDialog(combined)
+        return cleaned.isEmpty ? inherited : cleaned
+    }
+
+    private static func sanitizedDialog(_ raw: String) -> String {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let scalars = collapsed.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let cleaned = String(String.UnicodeScalarView(scalars))
+        if cleaned.count <= maxDialogCharacters { return cleaned }
+        return String(cleaned.prefix(maxDialogCharacters))
     }
 
     struct Candidate {

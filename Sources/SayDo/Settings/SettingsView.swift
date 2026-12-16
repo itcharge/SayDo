@@ -290,6 +290,9 @@ private struct ProfileEditor: View {
                         Toggle("支持 JSON 输出约束（response_format: json_object）", isOn: $draft.capabilities.jsonObjectMode)
                             .toggleStyle(.switch)
                             .controlSize(.small)
+                        Toggle("支持流式输出（stream，边生成边预跑安全校验）", isOn: $draft.capabilities.streaming)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         fieldRow("思考模式") {
                             Picker("思考模式", selection: $draft.reasoning) {
                                 ForEach(ReasoningMode.allCases, id: \.self) { mode in

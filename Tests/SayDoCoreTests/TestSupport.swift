@@ -263,6 +263,75 @@ func jsonObject(from data: Data?) throws -> [String: Any] {
     return object
 }
 
+struct VerifierCall: Sendable, Equatable {
+    let instruction: String
+    let summary: String
+    let frame: FrameSnapshot
+}
+
+actor ScriptedCompletionVerifier: CompletionVerifying {
+    private var checks: [CompletionCheck]
+    private(set) var calls: [VerifierCall] = []
+
+    init(_ checks: [CompletionCheck] = []) {
+        self.checks = checks
+    }
+
+    func verify(instruction: String, summary: String, frame: FrameSnapshot) async -> CompletionCheck {
+        calls.append(VerifierCall(instruction: instruction, summary: summary, frame: frame))
+        guard !checks.isEmpty else { return .unavailable(reason: "未编排校验结果") }
+        return checks.removeFirst()
+    }
+
+    func recordedCalls() -> [VerifierCall] { calls }
+    func callCount() -> Int { calls.count }
+}
+
+/// 流式回放客户端：把脚本化 JSON 按固定字符数切片回调，验证流式解析与安全门预评估。
+actor ChunkedReplayModelClient: ModelClient {
+    private var queue: [String]
+    private(set) var recorded: [CompletionRequest] = []
+    private let chunkSize: Int
+
+    init(scriptedJSON: [String], chunkSize: Int = 13) {
+        self.queue = scriptedJSON
+        self.chunkSize = max(1, chunkSize)
+    }
+
+    func complete(_ request: CompletionRequest) async throws -> CompletionReply {
+        try await next(request)
+    }
+
+    func completeStreaming(
+        _ request: CompletionRequest,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> CompletionReply {
+        let reply = try await next(request)
+        let characters = Array(reply.content)
+        var offset = 0
+        while offset < characters.count {
+            try Task.checkCancellation()
+            let end = min(offset + chunkSize, characters.count)
+            await onDelta(String(characters[offset..<end]))
+            offset = end
+        }
+        return reply
+    }
+
+    private func next(_ request: CompletionRequest) async throws -> CompletionReply {
+        try Task.checkCancellation()
+        recorded.append(request)
+        guard !queue.isEmpty else {
+            throw ModelClientError.invalidResponse("流式回放脚本已用完")
+        }
+        let content = queue.removeFirst()
+        return CompletionReply(content: content, finishReason: "stop")
+    }
+
+    func recordedRequests() -> [CompletionRequest] { recorded }
+    func remainingCount() -> Int { queue.count }
+}
+
 func validPlanJSON(actions: String, summary: String? = nil, note: String = "测试计划", risk: Int? = nil) -> String {
     let riskField = risk.map { "\"risk\":\($0)," } ?? ""
     if let summary {
