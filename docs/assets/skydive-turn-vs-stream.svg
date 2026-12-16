@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800" role="img" aria-labelledby="title desc">
+  <title id="title">回合制电脑操作与 Skydive 实时流的对比</title>
+  <desc id="desc">上半部分是旧式回合制：截屏、上传、思考、执行、等待、再截屏依次排队。下半部分是 Skydive：桌面实时视频流和语音流持续送入模型，模型同时输出动作和屏幕标注。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 1.5 L10 6 L2 10.5" fill="none" stroke="#1E2A32" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrowWhite" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 1.5 L10 6 L2 10.5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 1.5 L10 6 L2 10.5" fill="none" stroke="#1F8A78" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="800" rx="28" fill="#FAF7F0"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <text x="56" y="72" font-size="34" font-weight="700" fill="#1E2A32">同一道题，两种做法</text>
+    <text x="56" y="108" font-size="19" fill="#5E6B70">旧办法像寄信：拍一张、等回信、再拍一张。Skydive 把过程改成了视频通话。</text>
+
+    <rect x="48" y="136" width="1104" height="250" rx="22" fill="#FFFDF8" stroke="#D8D2C4" stroke-width="1.5"/>
+    <rect x="72" y="158" width="184" height="36" rx="18" fill="#EDE7DA"/>
+    <text x="164" y="182" font-size="17" font-weight="700" text-anchor="middle" fill="#44515A">旧式 · 回合制</text>
+    <text x="276" y="183" font-size="16" fill="#5E6B70">每一步都做完，才轮到下一步</text>
+
+    <g font-size="15" fill="#1E2A32">
+      <rect x="72" y="216" width="156" height="100" rx="14" fill="#F4F0E6" stroke="#CFC7B6" stroke-width="1.5"/>
+      <text x="150" y="250" font-size="17" font-weight="700" text-anchor="middle">① 截屏</text>
+      <text x="150" y="278" font-size="14" text-anchor="middle" fill="#5E6B70">模型：给我看</text>
+      <text x="150" y="298" font-size="14" text-anchor="middle" fill="#5E6B70">现在的屏幕</text>
+
+      <rect x="252" y="216" width="156" height="100" rx="14" fill="#F4F0E6" stroke="#CFC7B6" stroke-width="1.5"/>
+      <text x="330" y="250" font-size="17" font-weight="700" text-anchor="middle">② 上传</text>
+      <text x="330" y="278" font-size="14" text-anchor="middle" fill="#5E6B70">截图打包</text>
+      <text x="330" y="298" font-size="14" text-anchor="middle" fill="#5E6B70">发给模型</text>
+
+      <rect x="432" y="216" width="156" height="100" rx="14" fill="#F4F0E6" stroke="#CFC7B6" stroke-width="1.5"/>
+      <text x="510" y="250" font-size="17" font-weight="700" text-anchor="middle">③ 看懂再想</text>
+      <text x="510" y="278" font-size="14" text-anchor="middle" fill="#5E6B70">读图、判断</text>
+      <text x="510" y="298" font-size="14" text-anchor="middle" fill="#5E6B70">生成下一步</text>
+
+      <rect x="612" y="216" width="156" height="100" rx="14" fill="#F4F0E6" stroke="#CFC7B6" stroke-width="1.5"/>
+      <text x="690" y="250" font-size="17" font-weight="700" text-anchor="middle">④ 执行</text>
+      <text x="690" y="278" font-size="14" text-anchor="middle" fill="#5E6B70">把动作发回</text>
+      <text x="690" y="298" font-size="14" text-anchor="middle" fill="#5E6B70">电脑上点下去</text>
+
+      <rect x="792" y="216" width="156" height="100" rx="14" fill="#F4F0E6" stroke="#CFC7B6" stroke-width="1.5"/>
+      <text x="870" y="250" font-size="17" font-weight="700" text-anchor="middle">⑤ 等反应</text>
+      <text x="870" y="278" font-size="14" text-anchor="middle" fill="#5E6B70">界面刷新、弹窗</text>
+      <text x="870" y="298" font-size="14" text-anchor="middle" fill="#5E6B70">加载都要等</text>
+
+      <rect x="972" y="216" width="156" height="100" rx="14" fill="#F4F0E6" stroke="#CFC7B6" stroke-width="1.5"/>
+      <text x="1050" y="250" font-size="17" font-weight="700" text-anchor="middle">⑥ 再截屏</text>
+      <text x="1050" y="278" font-size="14" text-anchor="middle" fill="#5E6B70">看刚才有没有</text>
+      <text x="1050" y="298" font-size="14" text-anchor="middle" fill="#5E6B70">生效，再来一轮</text>
+    </g>
+    <line x1="230" y1="266" x2="248" y2="266" stroke="#1E2A32" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="410" y1="266" x2="428" y2="266" stroke="#1E2A32" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="590" y1="266" x2="608" y2="266" stroke="#1E2A32" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="770" y1="266" x2="788" y2="266" stroke="#1E2A32" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="950" y1="266" x2="968" y2="266" stroke="#1E2A32" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="72" y="358" font-size="16" fill="#5E6B70">一轮接一轮，模型和电脑轮流干等；真正“动手”的时间，被夹在长长的队伍里。</text>
+
+    <rect x="48" y="414" width="1104" height="292" rx="22" fill="#FFFDF8" stroke="#D8D2C4" stroke-width="1.5"/>
+    <rect x="72" y="436" width="196" height="36" rx="18" fill="#E9F0FA"/>
+    <text x="170" y="460" font-size="17" font-weight="700" text-anchor="middle" fill="#284E8E">Skydive · 实时流</text>
+    <text x="286" y="461" font-size="16" fill="#5E6B70">画面和声音持续送进去，不用等“这一轮”结束</text>
+
+    <rect x="78" y="500" width="244" height="76" rx="16" fill="#E9F0FA" stroke="#3566B8" stroke-width="2"/>
+    <text x="200" y="532" font-size="19" font-weight="700" text-anchor="middle" fill="#284E8E">桌面实时视频流</text>
+    <text x="200" y="557" font-size="14" text-anchor="middle" fill="#44515A">整个桌面持续可见，动作时也不断</text>
+
+    <rect x="78" y="600" width="244" height="76" rx="16" fill="#FBEFD9" stroke="#C9771B" stroke-width="2"/>
+    <text x="200" y="632" font-size="19" font-weight="700" text-anchor="middle" fill="#92530F">你的声音</text>
+    <text x="200" y="657" font-size="14" text-anchor="middle" fill="#44515A">音频 token 直接流进模型</text>
+
+    <path d="M322 538 C 364 538 372 570 402 570" fill="none" stroke="#1E2A32" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M322 638 C 364 638 372 600 402 600" fill="none" stroke="#1E2A32" stroke-width="2.5" marker-end="url(#arrow)"/>
+
+    <rect x="408" y="506" width="320" height="152" rx="24" fill="#1E2A32"/>
+    <text x="568" y="538" font-size="15" text-anchor="middle" fill="#B9C6CC">同时看、同时听、同时决定</text>
+    <text x="568" y="576" font-size="28" font-weight="700" text-anchor="middle" fill="#FFFFFF">GPT-6.1 Terra</text>
+    <text x="568" y="612" font-size="15" text-anchor="middle" fill="#D7E0E4">画面不是一次性的照片</text>
+    <text x="568" y="634" font-size="15" text-anchor="middle" fill="#D7E0E4">而是一条一直在更新的时间线</text>
+
+    <path d="M730 566 C 762 566 764 566 794 566" fill="none" stroke="#FFFFFF" stroke-width="0" />
+    <line x1="730" y1="566" x2="792" y2="566" stroke="#1E2A32" stroke-width="2.5" marker-end="url(#arrow)"/>
+
+    <rect x="798" y="506" width="294" height="86" rx="16" fill="#E1F3EE" stroke="#1F8A78" stroke-width="2"/>
+    <text x="945" y="540" font-size="19" font-weight="700" text-anchor="middle" fill="#16695B">点击、输入、画圈标注</text>
+    <text x="945" y="566" font-size="14" text-anchor="middle" fill="#44515A">动作和屏幕上的讲解同时发生</text>
+
+    <path d="M945 506 C 945 484 900 476 840 476 L 200 476 L 200 496" fill="none" stroke="#1F8A78" stroke-width="2.5" stroke-dasharray="8 7" marker-end="url(#arrowTeal)"/>
+    <text x="588" y="495" font-size="14" text-anchor="middle" fill="#16695B">动手的时候，模型仍看得见屏幕</text>
+
+    <text x="798" y="644" font-size="15" fill="#5E6B70">你说到一半，它可能已经开始做第一步。</text>
+    <text x="798" y="668" font-size="15" fill="#5E6B70">想改方向，随时开口；动一下鼠标也能把它按停。</text>
+
+    <text x="56" y="748" font-size="16" fill="#44515A">OpenAI 官方口径：与同一个 GPT-6.1 Terra 的旧版电脑操作相比，动作响应默认快 17 倍、极速档快 26 倍；</text>
+    <text x="56" y="774" font-size="16" fill="#44515A">OSWorld 2.1 的单任务耗时约从 11 分钟降到 2 分钟。以上是厂商自测，且“响应快”不等于所有任务都同比例变快。</text>
+  </g>
+</svg>

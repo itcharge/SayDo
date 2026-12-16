@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-labelledby="title desc">
+  <title id="title">AI 用电脑的四个基本步骤</title>
+  <desc id="desc">看、想、做、验四个步骤组成循环，验证后带着新画面回到观察。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 1.5 L10 6 L2 10.5" fill="none" stroke="#1E2A32" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="560" rx="28" fill="#FAF7F0"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <text x="64" y="76" font-size="34" font-weight="700" fill="#1E2A32">AI 用电脑，绕不开这四步</text>
+    <text x="64" y="112" font-size="19" fill="#5E6B70">桌面代理 = 一个只能读文字和图片的大脑 + 一套替它看和动手的设备</text>
+
+    <g>
+      <rect x="64" y="164" width="248" height="196" rx="22" fill="#E9F0FA" stroke="#3566B8" stroke-width="2"/>
+      <circle cx="102" cy="202" r="20" fill="#3566B8"/>
+      <text x="102" y="208" font-size="16" font-weight="700" text-anchor="middle" fill="#FFFFFF">01</text>
+      <text x="286" y="210" font-size="30" font-weight="700" text-anchor="end" fill="#284E8E">看</text>
+      <text x="88" y="258" font-size="19" font-weight="600" fill="#1E2A32">截屏 / 读控件清单</text>
+      <text x="88" y="292" font-size="16" fill="#44515A">把眼前的界面，变成</text>
+      <text x="88" y="318" font-size="16" fill="#44515A">模型能读进去的东西。</text>
+    </g>
+
+    <g>
+      <rect x="340" y="164" width="248" height="196" rx="22" fill="#FBEFD9" stroke="#C9771B" stroke-width="2"/>
+      <circle cx="378" cy="202" r="20" fill="#C9771B"/>
+      <text x="378" y="208" font-size="16" font-weight="700" text-anchor="middle" fill="#FFFFFF">02</text>
+      <text x="562" y="210" font-size="30" font-weight="700" text-anchor="end" fill="#92530F">想</text>
+      <text x="364" y="258" font-size="19" font-weight="600" fill="#1E2A32">理解画面，拆出动作</text>
+      <text x="364" y="292" font-size="16" fill="#44515A">下一步点哪、输什么、</text>
+      <text x="364" y="318" font-size="16" fill="#44515A">还是先停下问人。</text>
+    </g>
+
+    <g>
+      <rect x="616" y="164" width="248" height="196" rx="22" fill="#E1F3EE" stroke="#1F8A78" stroke-width="2"/>
+      <circle cx="654" cy="202" r="20" fill="#1F8A78"/>
+      <text x="654" y="208" font-size="16" font-weight="700" text-anchor="middle" fill="#FFFFFF">03</text>
+      <text x="838" y="210" font-size="30" font-weight="700" text-anchor="end" fill="#16695B">做</text>
+      <text x="640" y="258" font-size="19" font-weight="600" fill="#1E2A32">移动鼠标 / 敲键盘</text>
+      <text x="640" y="292" font-size="16" fill="#44515A">按校验过的动作，</text>
+      <text x="640" y="318" font-size="16" fill="#44515A">在真实应用里动手。</text>
+    </g>
+
+    <g>
+      <rect x="892" y="164" width="248" height="196" rx="22" fill="#FAE7E2" stroke="#C75B4B" stroke-width="2"/>
+      <circle cx="930" cy="202" r="20" fill="#C75B4B"/>
+      <text x="930" y="208" font-size="16" font-weight="700" text-anchor="middle" fill="#FFFFFF">04</text>
+      <text x="1114" y="210" font-size="30" font-weight="700" text-anchor="end" fill="#9D3F31">验</text>
+      <text x="916" y="258" font-size="19" font-weight="600" fill="#1E2A32">画面真的变了吗</text>
+      <text x="916" y="292" font-size="16" fill="#44515A">等一等、看一眼，</text>
+      <text x="916" y="318" font-size="16" fill="#44515A">确认结果是否生效。</text>
+    </g>
+
+    <line x1="314" y1="262" x2="334" y2="262" stroke="#1E2A32" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <line x1="590" y1="262" x2="610" y2="262" stroke="#1E2A32" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <line x1="866" y1="262" x2="886" y2="262" stroke="#1E2A32" stroke-width="2.5" marker-end="url(#arrow)"/>
+
+    <path d="M1016 360 L1016 412 Q1016 434 994 434 L206 434 Q184 434 184 412 L184 374" fill="none" stroke="#1E2A32" stroke-width="2.5" stroke-dasharray="9 9" marker-end="url(#arrow)"/>
+    <rect x="396" y="414" width="408" height="40" rx="20" fill="#FAF7F0" stroke="#D8D2C4" stroke-width="1.5"/>
+    <text x="600" y="440" font-size="17" text-anchor="middle" fill="#44515A">没做完？带着新画面，再转一圈</text>
+
+    <text x="64" y="526" font-size="18" fill="#5E6B70">看起来简单，但“快、准、稳”的差别，全藏在每一圈怎么衔接。</text>
+  </g>
+</svg>

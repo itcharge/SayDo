@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="840" viewBox="0 0 1200 840" role="img" aria-labelledby="title desc">
+  <title id="title">SayDo 的实现流水线</title>
+  <desc id="desc">SayDo 每步依次经过：截图与辅助功能控件清单；视觉模型输出最多六个动作的 JSON 计划；严格解码与原生策略审查；危险动作单独确认后执行；最后等待画面变化并用独立校验器检查完成。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 1.5 L10 6 L2 10.5" fill="none" stroke="#1E2A32" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="840" rx="28" fill="#FAF7F0"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <text x="56" y="64" font-size="32" font-weight="700" fill="#1E2A32">SayDo 的流水线：先拿证据，再动手，最后还要复核</text>
+    <text x="56" y="98" font-size="18" fill="#5E6B70">原生 Swift 单进程；“截图 + 控件清单”一起看；完整计划通过严格解码和原生策略后，才轮到执行器。</text>
+
+    <g>
+      <rect x="56" y="140" width="204" height="330" rx="18" fill="#E9F0FA" stroke="#3566B8" stroke-width="2"/>
+      <text x="158" y="174" font-size="14" font-weight="700" text-anchor="middle" fill="#284E8E">第 1 步 · 看</text>
+      <text x="78" y="210" font-size="22" font-weight="700" fill="#1E2A32">屏幕 + 控件清单</text>
+      <text x="78" y="246" font-size="14" fill="#33414A">截当前正在操作的屏</text>
+      <text x="78" y="274" font-size="14" fill="#33414A">长边 ≤ 1440，JPEG 0.72</text>
+      <text x="78" y="302" font-size="14" fill="#33414A">读取前台窗口的控件、</text>
+      <text x="78" y="328" font-size="14" fill="#33414A">角色与对话框标题</text>
+      <text x="78" y="356" font-size="14" fill="#33414A">坐标统一成 0–1000</text>
+      <text x="78" y="392" font-size="14" fill="#284E8E">帧环留最近 8 张变化帧</text>
+      <text x="78" y="426" font-size="13" fill="#5E6B70">截图回答“长什么样”</text>
+      <text x="78" y="448" font-size="13" fill="#5E6B70">AX 回答“叫什么、在哪”</text>
+    </g>
+
+    <g>
+      <rect x="274" y="140" width="204" height="330" rx="18" fill="#EFE9F7" stroke="#7A5BA6" stroke-width="2"/>
+      <text x="376" y="174" font-size="14" font-weight="700" text-anchor="middle" fill="#5C4382">第 2 步 · 想</text>
+      <text x="296" y="210" font-size="22" font-weight="700" fill="#1E2A32">写一份 JSON 计划</text>
+      <text x="296" y="246" font-size="14" fill="#33414A">截图 + 指令 + 历史 +</text>
+      <text x="296" y="272" font-size="14" fill="#33414A">控件清单，一起发给</text>
+      <text x="296" y="298" font-size="14" fill="#33414A">任意可换的视觉模型</text>
+      <text x="296" y="332" font-size="14" fill="#33414A">一份计划最多 6 个动作</text>
+      <text x="296" y="366" font-size="14" fill="#33414A">每个动作写明 op 与参数</text>
+      <text x="296" y="400" font-size="14" fill="#33414A">禁止 Shell、脚本类动作</text>
+      <text x="296" y="434" font-size="13" fill="#5E6B70">模型只写“申请单”，</text>
+      <text x="296" y="456" font-size="13" fill="#5E6B70">碰不到真正的鼠标键盘</text>
+    </g>
+
+    <g>
+      <rect x="492" y="140" width="204" height="330" rx="18" fill="#FAE7E2" stroke="#C75B4B" stroke-width="2"/>
+      <text x="594" y="174" font-size="14" font-weight="700" text-anchor="middle" fill="#9D3F31">第 3 步 · 审</text>
+      <text x="514" y="210" font-size="22" font-weight="700" fill="#1E2A32">原生策略复核</text>
+      <text x="514" y="246" font-size="14" fill="#33414A">严格解码整份计划：</text>
+      <text x="514" y="272" font-size="14" fill="#33414A">未知动作、超长、乱序</text>
+      <text x="514" y="298" font-size="14" fill="#33414A">直接拒绝，不做猜测</text>
+      <text x="514" y="332" font-size="14" fill="#33414A">动作级风险地板：按钮名</text>
+      <text x="514" y="358" font-size="14" fill="#33414A">对话框、组合键都算数</text>
+      <text x="514" y="392" font-size="14" fill="#33414A">危险输入直接拦下</text>
+      <text x="514" y="426" font-size="13" fill="#5E6B70">模型自评风险只能加码，</text>
+      <text x="514" y="448" font-size="13" fill="#5E6B70">不能给自己的操作减刑</text>
+    </g>
+
+    <g>
+      <rect x="710" y="140" width="204" height="330" rx="18" fill="#FBEFD9" stroke="#C9771B" stroke-width="2"/>
+      <text x="812" y="174" font-size="14" font-weight="700" text-anchor="middle" fill="#92530F">第 4 步 · 问与做</text>
+      <text x="732" y="210" font-size="22" font-weight="700" fill="#1E2A32">危险动作单独问</text>
+      <text x="732" y="246" font-size="14" fill="#33414A">仅危险确认模式下：</text>
+      <text x="732" y="272" font-size="14" fill="#33414A">只拦住危险的那一条，</text>
+      <text x="732" y="298" font-size="14" fill="#33414A">同一步普通动作照做</text>
+      <text x="732" y="332" font-size="14" fill="#33414A">薄荷色虚拟光标显示落点</text>
+      <text x="732" y="366" font-size="14" fill="#33414A">输入前确认焦点在输入框</text>
+      <text x="732" y="400" font-size="14" fill="#33414A">失败原因写回历史重试</text>
+      <text x="732" y="434" font-size="13" fill="#5E6B70">系统指针不动，你可以</text>
+      <text x="732" y="456" font-size="13" fill="#5E6B70">同时做自己的事</text>
+    </g>
+
+    <g>
+      <rect x="928" y="140" width="204" height="330" rx="18" fill="#E1F3EE" stroke="#1F8A78" stroke-width="2"/>
+      <text x="1030" y="174" font-size="14" font-weight="700" text-anchor="middle" fill="#16695B">第 5 步 · 验</text>
+      <text x="950" y="210" font-size="22" font-weight="700" fill="#1E2A32">画面与独立复核</text>
+      <text x="950" y="246" font-size="14" fill="#33414A">动作后最多等 0.8 秒，</text>
+      <text x="950" y="272" font-size="14" fill="#33414A">每 0.1 秒看画面变没变</text>
+      <text x="950" y="298" font-size="14" fill="#33414A">变化帧直接留作下一轮</text>
+      <text x="950" y="332" font-size="14" fill="#33414A">最后动作没带来变化？</text>
+      <text x="950" y="358" font-size="14" fill="#33414A">那就拒绝它说 done</text>
+      <text x="950" y="392" font-size="14" fill="#33414A">再独立问一次校验器：</text>
+      <text x="950" y="418" font-size="14" fill="#33414A">真做完了吗？把握多少？</text>
+      <text x="950" y="448" font-size="13" fill="#5E6B70">重复同一计划：先反馈</text>
+      <text x="950" y="464" font-size="13" fill="#5E6B70">换方法，再犯才停</text>
+    </g>
+
+    <line x1="262" y1="304" x2="270" y2="304" stroke="#1E2A32" stroke-width="2.4" marker-end="url(#arrow)"/>
+    <line x1="480" y1="304" x2="488" y2="304" stroke="#1E2A32" stroke-width="2.4" marker-end="url(#arrow)"/>
+    <line x1="698" y1="304" x2="706" y2="304" stroke="#1E2A32" stroke-width="2.4" marker-end="url(#arrow)"/>
+    <line x1="916" y1="304" x2="924" y2="304" stroke="#1E2A32" stroke-width="2.4" marker-end="url(#arrow)"/>
+
+    <rect x="56" y="508" width="1076" height="120" rx="18" fill="#1E2A32"/>
+    <rect x="78" y="530" width="132" height="30" rx="15" fill="#F2C14E"/>
+    <text x="144" y="551" font-size="14" font-weight="700" text-anchor="middle" fill="#1E2A32">硬规矩</text>
+    <text x="82" y="592" font-size="21" font-weight="700" fill="#FFFFFF">完整计划通过解码与策略复核之前，任何动作都不会执行。</text>
+    <text x="82" y="616" font-size="14" fill="#C8D3D8">模型流式输出时，动作对象一解出就并行送去预评估；预评估只用来省时间，不越过最终复核——它是一道减速带，不是侧门。</text>
+
+    <g font-size="15" fill="#44515A">
+      <rect x="56" y="654" width="520" height="112" rx="16" fill="#FFFDF8" stroke="#D8D2C4" stroke-width="1.5"/>
+      <text x="78" y="686" font-size="17" font-weight="700" fill="#1E2A32">和 Freefall 最大的区别</text>
+      <text x="78" y="714">Freefall 一行命令到了就执行；SayDo 目前等整份计划</text>
+      <text x="78" y="738">过审后才执行。原因很朴素：电脑上的动作，没法 Ctrl+Z。</text>
+
+      <rect x="596" y="654" width="536" height="112" rx="16" fill="#FFFDF8" stroke="#D8D2C4" stroke-width="1.5"/>
+      <text x="618" y="686" font-size="17" font-weight="700" fill="#1E2A32">旁边的两条支线</text>
+      <text x="618" y="714">语音：分句稳定就进执行队列，不用等整段说完。</text>
+      <text x="618" y="738">测量：埋点记录“首个动作到回复结束”的耗时，用数据决定要不要真流式执行。</text>
+    </g>
+  </g>
+</svg>

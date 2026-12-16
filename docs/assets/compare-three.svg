@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800" role="img" aria-labelledby="title desc">
+  <title id="title">Skydive、Freefall 与 SayDo 的路线对比</title>
+  <desc id="desc">Skydive 用实时视频和音频流驱动闭源模型；Freefall 是 MIT 开源的逐行命令流水线；SayDo 是原生 Swift 的整份计划先审查再执行方案。</desc>
+  <rect x="0" y="0" width="1200" height="800" rx="28" fill="#FAF7F0"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <text x="56" y="66" font-size="32" font-weight="700" fill="#1E2A32">三条路线，三种取舍</text>
+    <text x="56" y="100" font-size="18" fill="#5E6B70">同样想让 AI 用电脑，它们把筹码押在了不同地方。</text>
+
+    <g>
+      <rect x="56" y="140" width="352" height="548" rx="22" fill="#FFFDF8" stroke="#D8D2C4" stroke-width="1.5"/>
+      <path d="M56 162 Q56 140 78 140 L386 140 Q408 140 408 162 L408 232 L56 232 Z" fill="#3566B8"/>
+      <text x="80" y="184" font-size="25" font-weight="700" fill="#FFFFFF">Skydive</text>
+      <text x="80" y="212" font-size="14" fill="#DCE7F8">OpenAI · 闭源 · ChatGPT Mac 客户端</text>
+
+      <text x="80" y="264" font-size="13" font-weight="700" fill="#3566B8">怎么看</text>
+      <text x="80" y="288" font-size="15" fill="#1E2A32">整个桌面的实时视频流，</text>
+      <text x="80" y="310" font-size="15" fill="#1E2A32">动作执行时也不断。</text>
+
+      <text x="80" y="344" font-size="13" font-weight="700" fill="#3566B8">怎么听</text>
+      <text x="80" y="368" font-size="15" fill="#1E2A32">语音直接变成音频 token，</text>
+      <text x="80" y="390" font-size="15" fill="#1E2A32">不等完整文字稿。</text>
+
+      <text x="80" y="424" font-size="13" font-weight="700" fill="#3566B8">怎么做</text>
+      <text x="80" y="448" font-size="15" fill="#1E2A32">边看边操作，还能叠字、</text>
+      <text x="80" y="470" font-size="15" fill="#1E2A32">画圈讲解；说到一半就起步。</text>
+
+      <text x="80" y="504" font-size="13" font-weight="700" fill="#3566B8">怎么兜底</text>
+      <text x="80" y="528" font-size="15" fill="#1E2A32">实时安全检查；发送、删除</text>
+      <text x="80" y="550" font-size="15" fill="#1E2A32">等动作前停下来请用户确认。</text>
+
+      <text x="80" y="592" font-size="13" font-weight="700" fill="#3566B8">代价</text>
+      <text x="80" y="616" font-size="15" fill="#1E2A32">闭源、绑 OpenAI 模型与订阅，</text>
+      <text x="80" y="638" font-size="15" fill="#1E2A32">画面和声音持续上传。</text>
+    </g>
+
+    <g>
+      <rect x="424" y="140" width="352" height="548" rx="22" fill="#FFFDF8" stroke="#D8D2C4" stroke-width="1.5"/>
+      <path d="M424 162 Q424 140 446 140 L754 140 Q776 140 776 162 L776 232 L424 232 Z" fill="#C9771B"/>
+      <text x="448" y="184" font-size="25" font-weight="700" fill="#FFFFFF">Freefall</text>
+      <text x="448" y="212" font-size="14" fill="#FBECD2">MIT 开源 · Python 大脑 + Swift 外壳</text>
+
+      <text x="448" y="264" font-size="13" font-weight="700" fill="#92530F">怎么看</text>
+      <text x="448" y="288" font-size="15" fill="#1E2A32">变化门控的画面流：每秒 4 帧，</text>
+      <text x="448" y="310" font-size="15" fill="#1E2A32">只留变化的，再加 8 帧帧环。</text>
+
+      <text x="448" y="344" font-size="13" font-weight="700" fill="#92530F">怎么想</text>
+      <text x="448" y="368" font-size="15" fill="#1E2A32">大模型一行写一条命令；</text>
+      <text x="448" y="390" font-size="15" fill="#1E2A32">是非小问题交给快决策模型。</text>
+
+      <text x="448" y="424" font-size="13" font-weight="700" fill="#92530F">怎么做</text>
+      <text x="448" y="448" font-size="15" fill="#1E2A32">这一行写完就送安全门，</text>
+      <text x="448" y="470" font-size="15" fill="#1E2A32">通过就执行，不等整份回复。</text>
+
+      <text x="448" y="504" font-size="13" font-weight="700" fill="#92530F">怎么兜底</text>
+      <text x="448" y="528" font-size="15" fill="#1E2A32">规则 + 风险地板 + 确认；</text>
+      <text x="448" y="550" font-size="15" fill="#1E2A32">Esc 两下急停；独立验收完成。</text>
+
+      <text x="448" y="592" font-size="13" font-weight="700" fill="#92530F">代价</text>
+      <text x="448" y="616" font-size="15" fill="#1E2A32">流程和配置多，模型随意换；</text>
+      <text x="448" y="638" font-size="15" fill="#1E2A32">平台支持与精细度还在打磨。</text>
+    </g>
+
+    <g>
+      <rect x="792" y="140" width="352" height="548" rx="22" fill="#FFFDF8" stroke="#D8D2C4" stroke-width="1.5"/>
+      <path d="M792 162 Q792 140 814 140 L1122 140 Q1144 140 1144 162 L1144 232 L792 232 Z" fill="#1F8A78"/>
+      <text x="816" y="184" font-size="25" font-weight="700" fill="#FFFFFF">SayDo</text>
+      <text x="816" y="212" font-size="14" fill="#D9F0EA">本仓库 · 原生 Swift · 模型可换</text>
+
+      <text x="816" y="264" font-size="13" font-weight="700" fill="#16695B">怎么看</text>
+      <text x="816" y="288" font-size="15" fill="#1E2A32">截图 + 辅助功能控件清单，</text>
+      <text x="816" y="310" font-size="15" fill="#1E2A32">再用 8 帧环留住变化画面。</text>
+
+      <text x="816" y="344" font-size="13" font-weight="700" fill="#16695B">怎么想</text>
+      <text x="816" y="368" font-size="15" fill="#1E2A32">整份 JSON 计划，最多 6 个动作，</text>
+      <text x="816" y="390" font-size="15" fill="#1E2A32">严格解码，不认识的 op 直接拒。</text>
+
+      <text x="816" y="424" font-size="13" font-weight="700" fill="#16695B">怎么做</text>
+      <text x="816" y="448" font-size="15" fill="#1E2A32">计划全部过审后才动手；</text>
+      <text x="816" y="470" font-size="15" fill="#1E2A32">只对危险动作逐条弹出确认。</text>
+
+      <text x="816" y="504" font-size="13" font-weight="700" fill="#16695B">怎么兜底</text>
+      <text x="816" y="528" font-size="15" fill="#1E2A32">风险地板 + 严格拦截危险输入；</text>
+      <text x="816" y="550" font-size="15" fill="#1E2A32">无画面变化拒绝完成，再做独立校验。</text>
+
+      <text x="816" y="592" font-size="13" font-weight="700" fill="#16695B">代价</text>
+      <text x="816" y="616" font-size="15" fill="#1E2A32">稳当、原生、零第三方依赖；</text>
+      <text x="816" y="638" font-size="15" fill="#1E2A32">但暂未边生成边执行，能力仍早期。</text>
+    </g>
+
+    <text x="56" y="734" font-size="16" fill="#44515A">快，是让“看”和“做”重叠；稳，是让每一次有副作用的动作都有闸门和验收。最难的是两样都要。</text>
+    <text x="56" y="766" font-size="13" fill="#5E6B70">说明：Skydive 的细节来自 OpenAI 公开说明，内部实现未开源；Freefall 与 SayDo 的流程依据源码整理（截至 2026-12-16）。</text>
+  </g>
+</svg>
