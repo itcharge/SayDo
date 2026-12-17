@@ -28,7 +28,7 @@ public struct VoiceTuning: Sendable, Equatable {
     public init(
         stableMs: Int = 450,
         stablePartialCount: Int = 2,
-        silenceBoundaryMs: Int = 520,
+        silenceBoundaryMs: Int = 400,
         textStableMs: Int = 200,
         finalGraceMs: Int = 2500,
         maxListeningMs: Int = 60_000,

@@ -51,6 +51,22 @@ struct OpenAIVoiceTests {
         #expect(cleared.model == OpenAIVoiceConfig.defaultModel)
     }
 
+    @Test("环境变量可提供 OpenAI 语音密钥且不读取钥匙串")
+    func configStoreReadsEnvironment() throws {
+        let store = InMemoryAPIKeyStore()
+        let suiteName = "saydo.openai.voice.env.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let configStore = KeychainOpenAIVoiceConfigStore(
+            keyStore: store,
+            defaults: defaults,
+            environment: ["OPENAI_API_KEY": "env-key"]
+        )
+        let config = try configStore.load()
+        #expect(config.apiKey == "env-key")
+        #expect(store.readCount() == 0)
+    }
+
     @Test("缺少 API Key 时拒绝写入")
     func configStoreRejectsEmptyKey() {
         let store = InMemoryAPIKeyStore()

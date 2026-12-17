@@ -410,13 +410,12 @@ struct HUDView: View {
             if let plan = model.currentPlan {
                 let actions = plan.review.actions.filter { $0.action != .done }
 
-                if !plan.plan.note.isEmpty {
-                    Text(plan.plan.note)
-                        .font(Theme.body)
-                        .foregroundStyle(.primary)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                // 只展示本地事实（敏感目标 + 风险级别），不直接回显模型 note，避免被屏幕注入内容误导。
+                Text(plan.localFactLine)
+                    .font(Theme.body)
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if actions.isEmpty {
                     Text("这一步没有需要执行的界面动作。")

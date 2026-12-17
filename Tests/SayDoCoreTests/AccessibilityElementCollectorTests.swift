@@ -22,6 +22,22 @@ struct AccessibilityElementCollectorTests {
         #expect(selected[2].label == "刷新" && selected[3].label == "登录")
     }
 
+    @Test("默认控件清单预算为 48 项，能覆盖计算器等按键较多的窗口")
+    func defaultBudgetCoversDenseKeypads() {
+        let candidates = (0..<45).map { index in
+            AXElementSummary(
+                role: "AXButton",
+                label: "键\(index)",
+                isTextInput: false,
+                normalizedX: 100 + (index % 10) * 80,
+                normalizedY: 400 + (index / 10) * 60
+            )
+        }
+        let selected = AccessibilityElementCollector.select(from: candidates)
+        #expect(selected.count == 45)
+        #expect(AccessibilityElementCollector.defaultMaxElements == 48)
+    }
+
     @Test("网页内容区控件优先于浏览器标签页/工具栏，重复的关闭按钮受限")
     func prioritizesWebContentOverBrowserChrome() {
         var candidates: [AccessibilityElementCollector.Candidate] = []

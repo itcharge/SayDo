@@ -365,8 +365,8 @@ final class HUDController {
             let actionCount = model.currentPlan?.approvalSummaries.count ?? 1
             let rowCount = min(max(actionCount, 1), 5)
             let charsPerLine = 38.0
-            let note = model.currentPlan?.plan.note ?? ""
-            let noteLines = max(1, Int(ceil(Double(note.count) / charsPerLine)))
+            let fact = model.currentPlan?.localFactLine ?? ""
+            let noteLines = max(1, Int(ceil(Double(fact.count) / charsPerLine)))
             let noteExtra = CGFloat(noteLines - 1) * 17
             let downgrade = model.currentPlan?.review.downgradeReason ?? ""
             let downgradeExtra: CGFloat = downgrade.isEmpty ? 0 : 46
@@ -418,7 +418,7 @@ final class HUDController {
                         y: screenFrame.maxY - ny * screenFrame.height
                     )
                 )
-            case .type, .key, .openApp, .menu, .wait, .needUser, .done:
+            case .type, .key, .openApp, .menu, .wait, .needUser, .done, .tapTarget:
                 break
             }
         }

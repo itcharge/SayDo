@@ -480,6 +480,64 @@ struct APIKeyStoreTests {
         #expect(EnvironmentAPIKeyStore.environmentNames(for: "saydo.profile.ABC") == [
             "SAYDO_API_KEY_SAYDO_PROFILE_ABC",
         ])
+        #expect(EnvironmentAPIKeyStore.environmentNames(for: "xfyun.apiKey") == [
+            "SAYDO_XFYUN_API_KEY", "XFYUN_API_KEY", "SAYDO_API_KEY_XFYUN_APIKEY",
+        ])
+        #expect(EnvironmentAPIKeyStore.environmentNames(for: "xfyun.apiSecret") == [
+            "SAYDO_XFYUN_API_SECRET", "XFYUN_API_SECRET", "SAYDO_API_KEY_XFYUN_APISECRET",
+        ])
+        #expect(EnvironmentAPIKeyStore.environmentNames(for: "openai.voice.apiKey") == [
+            "SAYDO_OPENAI_API_KEY", "OPENAI_API_KEY", "SAYDO_API_KEY_OPENAI_VOICE_APIKEY",
+        ])
+    }
+
+    @Test("环境变量优先：设置后不读取钥匙串")
+    func compositePrefersEnvironment() throws {
+        let primary = InMemoryAPIKeyStore(["deepseek-flash": "chain-key"])
+        let environment = EnvironmentAPIKeyStore(environment: ["DEEPSEEK_API_KEY": "env-key"])
+        let store = CompositeAPIKeyStore(primary: primary, fallback: environment, preferFallback: true)
+        #expect(try store.apiKey(for: "deepseek-flash") == "env-key")
+        #expect(primary.readCount() == 0)
+    }
+
+    @Test("钥匙串读取失败时回退环境变量")
+    func compositeFallsBackWhenKeychainFails() throws {
+        struct FailingStore: APIKeyStore {
+            func apiKey(for account: String) throws -> String? {
+                throw APIKeyStoreError.keychain(status: -25308, operation: "读取")
+            }
+            func saveAPIKey(_ key: String, for account: String) throws {}
+            func deleteAPIKey(for account: String) throws {}
+        }
+        let store = CompositeAPIKeyStore(
+            primary: FailingStore(),
+            fallback: EnvironmentAPIKeyStore(environment: ["DEEPSEEK_API_KEY": "env-key"])
+        )
+        #expect(try store.apiKey(for: "deepseek-flash") == "env-key")
+    }
+
+    @Test("工厂：环境变量存在时优先，SAYDO_USE_ENV_KEYS=1 时完全不访问钥匙串")
+    func factoryPrefersEnvironmentAndSupportsEnvOnlyMode() throws {
+        let primary = InMemoryAPIKeyStore(["deepseek-flash": "chain-key"])
+        let envFirst = APIKeyStoreFactory.make(environment: ["DEEPSEEK_API_KEY": "env-key"], keychain: primary)
+        #expect(try envFirst.apiKey(for: "deepseek-flash") == "env-key")
+        #expect(primary.readCount() == 0)
+
+        let chainOnly = APIKeyStoreFactory.make(environment: [:], keychain: primary)
+        #expect(try chainOnly.apiKey(for: "deepseek-flash") == "chain-key")
+
+        let envOnlyKeychain = InMemoryAPIKeyStore(["deepseek-flash": "chain-key"])
+        let envOnly = APIKeyStoreFactory.make(
+            environment: ["SAYDO_USE_ENV_KEYS": "1", "DEEPSEEK_API_KEY": "env-key"],
+            keychain: envOnlyKeychain
+        )
+        #expect(try envOnly.apiKey(for: "deepseek-flash") == "env-key")
+        #expect(envOnlyKeychain.readCount() == 0)
+        #expect(throws: APIKeyStoreError.readOnly) {
+            try envOnly.saveAPIKey("x", for: "deepseek-flash")
+        }
+        #expect(APIKeyStoreFactory.isEnvironmentOnly(["SAYDO_USE_ENV_KEYS": "TRUE"]))
+        #expect(!APIKeyStoreFactory.isEnvironmentOnly(["SAYDO_USE_ENV_KEYS": "0"]))
     }
 
     @Test("组合存储：Keychain 优先，环境变量兜底，写入只进 Keychain")

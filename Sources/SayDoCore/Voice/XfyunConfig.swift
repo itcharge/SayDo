@@ -74,21 +74,45 @@ public struct KeychainXfyunConfigStore: XfyunConfigStore, @unchecked Sendable {
 
     private let keyStore: any APIKeyStore
     private let defaults: UserDefaults
+    private let environment: [String: String]
 
     public init(
         keyStore: any APIKeyStore = KeychainAPIKeyStore(),
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = [:]
     ) {
         self.keyStore = keyStore
         self.defaults = defaults
+        self.environment = environment
+    }
+
+    private func environmentValue(_ names: [String]) -> String? {
+        for name in names {
+            if let value = environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !value.isEmpty {
+                return value
+            }
+        }
+        return nil
     }
 
     public func load() throws -> XfyunConfig {
-        XfyunConfig(
-            appID: defaults.string(forKey: Self.appIDDefaultsKey) ?? "",
-            apiKey: try keyStore.apiKey(for: Self.apiKeyAccount) ?? "",
-            apiSecret: try keyStore.apiKey(for: Self.apiSecretAccount) ?? ""
-        )
+        let appID = environmentValue(["SAYDO_XFYUN_APP_ID", "XFYUN_APP_ID"])
+            ?? defaults.string(forKey: Self.appIDDefaultsKey)
+            ?? ""
+        let apiKey: String
+        if let value = environmentValue(["SAYDO_XFYUN_API_KEY", "XFYUN_API_KEY"]) {
+            apiKey = value
+        } else {
+            apiKey = try keyStore.apiKey(for: Self.apiKeyAccount) ?? ""
+        }
+        let apiSecret: String
+        if let value = environmentValue(["SAYDO_XFYUN_API_SECRET", "XFYUN_API_SECRET"]) {
+            apiSecret = value
+        } else {
+            apiSecret = try keyStore.apiKey(for: Self.apiSecretAccount) ?? ""
+        }
+        return XfyunConfig(appID: appID, apiKey: apiKey, apiSecret: apiSecret)
     }
 
     public func save(_ config: XfyunConfig) throws {

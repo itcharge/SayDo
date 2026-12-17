@@ -20,7 +20,7 @@ struct VoiceInteractionStateTests {
         let tuning = VoiceTuning()
         #expect(tuning.stableMs == 450)
         #expect(tuning.stablePartialCount == 2)
-        #expect(tuning.silenceBoundaryMs == 520)
+        #expect(tuning.silenceBoundaryMs == 400)
         #expect(tuning.textStableMs == 200)
         #expect(tuning.finalGraceMs == 2500)
         #expect(tuning.maxListeningMs == 60_000)
@@ -152,7 +152,7 @@ struct VoiceInteractionStateTests {
         _ = state.partial(text: "打开浏览器", nowMs: 1000)
         #expect(state.audioRMS(0.1, nowMs: 1050).isEmpty)
         #expect(state.audioRMS(0.05, nowMs: 1090).isEmpty)
-        // 用户停顿：麦克风安静 520ms 且文本稳定 200ms 后，立刻提交这一句。
+        // 用户停顿：麦克风安静 400ms 且文本稳定 200ms 后，立刻提交这一句。
         #expect(state.audioRMS(0.0005, nowMs: 1400).isEmpty)
         let commits = state.audioRMS(0.0005, nowMs: 1610)
         #expect(commits == [.commitSegment("打开浏览器")])
@@ -163,8 +163,9 @@ struct VoiceInteractionStateTests {
         _ = state.partial(text: "打开浏览器打开哔哩哔哩", nowMs: 1700)
         #expect(state.audioRMS(0.1, nowMs: 1750).isEmpty)
         #expect(state.audioRMS(0.05, nowMs: 1790).isEmpty)
-        #expect(state.audioRMS(0.0005, nowMs: 2200).isEmpty)
-        #expect(state.audioRMS(0.0005, nowMs: 2310) == [.commitSegment("打开哔哩哔哩")])
+        // 400ms 停顿阈值：最后语音帧 1790 → 2180 还差 10ms，2190 触发提交。
+        #expect(state.audioRMS(0.0005, nowMs: 2180).isEmpty)
+        #expect(state.audioRMS(0.0005, nowMs: 2190) == [.commitSegment("打开哔哩哔哩")])
         #expect(state.phase == .listening)
 
         // 第三句说完结束聆听：final 只补交尾句，已提交的两句不重复。
@@ -206,10 +207,10 @@ struct VoiceInteractionStateTests {
         _ = state.partial(text: "打开", nowMs: 500)
         #expect(state.audioRMS(0.1, nowMs: 1000).isEmpty)
         #expect(state.audioRMS(0.1, nowMs: 1040).isEmpty)   // 持续 40ms 才确认开始说话
-        // 文本在 1300ms 才更新：虽然很快会安静 520ms，但要再稳定 200ms 才提交。
+        // 文本在 1300ms 才更新：安静 400ms 在 1440ms 就满足，但文本要再稳定 200ms（到 1500ms）才提交。
         _ = state.partial(text: "打开浏览器", nowMs: 1300)
-        #expect(state.audioRMS(0.0005, nowMs: 1559).isEmpty)
-        #expect(state.audioRMS(0.0005, nowMs: 1560) == [.commitSegment("打开浏览器")])
+        #expect(state.audioRMS(0.0005, nowMs: 1499).isEmpty)
+        #expect(state.audioRMS(0.0005, nowMs: 1500) == [.commitSegment("打开浏览器")])
 
         // 只说了「打开」两个字就停下：不足最短字数，不提交碎片，等 final 或后续补充。
         var short = startedState()
@@ -239,9 +240,9 @@ struct VoiceInteractionStateTests {
         _ = state.partial(text: "帮我搜索B站", nowMs: 200)
         _ = state.audioRMS(0.1, nowMs: 500)
         _ = state.audioRMS(0.1, nowMs: 540)
-        // 停顿 520ms 后只发 flushPhrase，不拿滞后的 partial 猜测提交。
-        #expect(state.audioRMS(0.0005, nowMs: 1000).isEmpty)
-        #expect(state.audioRMS(0.0005, nowMs: 1060) == [.flushPhrase])
+        // 停顿 400ms 后只发 flushPhrase，不拿滞后的 partial 猜测提交（最后语音帧 540 → 940 触发）。
+        #expect(state.audioRMS(0.0005, nowMs: 900).isEmpty)
+        #expect(state.audioRMS(0.0005, nowMs: 940) == [.flushPhrase])
         // 等待收句期间不重复请求。
         #expect(state.audioRMS(0.0005, nowMs: 1600).isEmpty)
 
@@ -266,6 +267,34 @@ struct VoiceInteractionStateTests {
         }
         #expect(finalCommits == ["并用播放器打开"])
         #expect(effects.contains(.captureEnded(notice: nil, timedOut: false)))
+    }
+
+    @Test("真实底噪（rms 0.0058）下说完一句停顿 400ms 后很快请求收句")
+    func realAmbientNoiseStillFlushesPhrase() {
+        // 复现 2026-12-17 23:17 真机日志：环境底噪 rms≈0.0057，说话峰值 rms≈0.03–0.05。
+        // 旧实现里噪声底停在 -50 dB 左右，底噪高于释放阈值，说完一句后永远等不到停顿收句。
+        var state = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
+        var now = 20
+        while now < 520 {
+            #expect(state.audioRMS(0.0058, nowMs: now).isEmpty)
+            now += 40
+        }
+        _ = state.partial(text: "使用浏览器打开", nowMs: 700)
+        while now < 1400 {
+            #expect(state.audioRMS(0.04, nowMs: now).isEmpty)
+            now += 40
+        }
+        // 说话结束回到环境底噪：400ms 停顿阈值 + 一帧采样内应触发收句。
+        var flushed = false
+        let deadline = now + 520
+        while now <= deadline {
+            if state.audioRMS(0.0058, nowMs: now).contains(.flushPhrase) {
+                flushed = true
+                break
+            }
+            now += 40
+        }
+        #expect(flushed)
     }
 
     @Test("收句后尾句为空时结束聆听正常完成，不提示最后一段没听清")

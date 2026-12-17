@@ -8,6 +8,8 @@ public enum MouseButton: String, Codable, Sendable, Equatable {
 /// 模型被允许提出的动作。动作只描述用户界面操作，不包含 Shell、脚本或代码执行。
 public enum PlannedAction: Sendable, Equatable {
     case tap(x: Double, y: Double, button: MouseButton, count: Int)
+    /// 点击当前窗口元素清单里编号为 index（从 1 开始）的控件；坐标由循环层从元素清单解析，模型无需抄坐标。
+    case tapTarget(index: Int, button: MouseButton, count: Int)
     case type(text: String)
     case key(combo: String)
     case scroll(x: Double, y: Double, dx: Double, dy: Double)
@@ -22,7 +24,7 @@ public enum PlannedAction: Sendable, Equatable {
 
     public var opName: String {
         switch self {
-        case .tap: return "tap"
+        case .tap, .tapTarget: return "tap"
         case .type: return "type"
         case .key: return "key"
         case .scroll: return "scroll"
@@ -54,6 +56,8 @@ public enum PlannedAction: Sendable, Equatable {
             return "\(prefix) (\(Int(x.rounded())), \(Int(y.rounded())))"
         case .type(let text):
             return "输入文本（\(text.count) 字）"
+        case .tapTarget(let index, _, _):
+            return "点击控件 #\(index)"
         case .key(let combo):
             return "按 \(KeyCombo.displayName(forRaw: combo))"
         case .scroll(_, _, let dx, let dy):

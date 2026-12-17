@@ -105,6 +105,19 @@ open dist/SayDo.app
 
 构建脚本会自动选用本机可用的 `Apple Development` / `Developer ID Application` 签名证书，让系统授权在重建后保持稳定；没有可用证书时回退 ad-hoc 签名（每次重建后需重新授权）。
 
+### 开发/测试启动：从环境变量读取密钥（不弹钥匙串密码）
+
+重新打包后首次读取钥匙串会弹出登录钥匙串密码授权。开发与真机验证时可以把密钥放进环境变量，完全不访问钥匙串：
+
+```bash
+cp .env.example .env.local   # 填入 DEEPSEEK_API_KEY 等（.env.local 已被 .gitignore 忽略）
+./scripts/run_app.sh         # 自动设置 SAYDO_USE_ENV_KEYS=1，用环境变量密钥启动 dist/SayDo.app
+```
+
+- 环境变量优先：只要对应变量非空，就不会读取钥匙串；设置 `SAYDO_USE_ENV_KEYS=1` 时完全禁用钥匙串（只读环境变量）。
+- 支持的变量：`DEEPSEEK_API_KEY`、`SAYDO_API_KEY_<账号>`（其他模型配置）、`XFYUN_APP_ID` / `XFYUN_API_KEY` / `XFYUN_API_SECRET`、`OPENAI_API_KEY`（也可使用 `SAYDO_` 前缀避免与其他工具冲突）。`.env.local` 中的值优先于当前 shell 已导出的同名变量。
+- 普通启动 `open dist/SayDo.app` 未设置环境变量时照常读取钥匙串；从已导出变量的 shell 启动时环境变量优先。
+
 ### 首次启动：授予权限
 
 启动后如果权限未就绪，会自动打开「权限与引导」：
@@ -130,7 +143,7 @@ open dist/SayDo.app
 ### 模型配置（设置 › 模型配置）
 
 - **内置预设**：默认使用 DeepSeek-Flash 4.1（模型 ID `deepseek-flash`，Base URL `https://api.deepseek.com`，数据边界为云端）。内置预设不可删除。
-- **模型 API Key**：在「模型 API Key（调用上方模型，只存钥匙串）」卡片中写入并保存，只保存在系统钥匙串，不显示、不写日志、不落盘明文；也可以使用环境变量 `DEEPSEEK_API_KEY`（其他配置的账号对应 `SAYDO_API_KEY_<账号>`）。它只用于调用上方模型配置，与「语音配置」里的讯飞 APIKey / OpenAI API Key 相互独立。
+- **模型 API Key**：在「模型 API Key（调用上方模型，只存钥匙串）」卡片中写入并保存，只保存在系统钥匙串，不显示、不写日志、不落盘明文；也可以使用环境变量 `DEEPSEEK_API_KEY`（其他配置的账号对应 `SAYDO_API_KEY_<账号>`）。设置对应环境变量后优先使用环境变量，不读取钥匙串；测试时可用 `SAYDO_USE_ENV_KEYS=1` 完全禁用钥匙串（见上方「开发/测试启动」）。它只用于调用上方模型配置，与「语音配置」里的讯飞 APIKey / OpenAI API Key 相互独立。
 - **测试连接**：只发送一条极小的文本请求，用于验证鉴权、模型名与响应格式，不会发送屏幕内容或截图。
 - **新增 OpenAI 兼容模型**：点击左侧「新增配置」，可填写：
   - 显示名称、接口类型（OpenAI 兼容接口 / 离线回放）、模型 ID、Base URL、数据边界（云端 / 本机）。云端模型必须使用 HTTPS，只有本机地址（`localhost` / `127.0.0.1`）允许 HTTP。
@@ -196,11 +209,13 @@ SayDo 没有 Dock 图标，正常启动会弹出权限引导或指令框。如�
 Sources/SayDoCore/     核心库：规划、原生策略、感知、执行器、运行追踪、语音状态机与分句队列
 Sources/SayDo/         应用壳：HUD、菜单栏、设置、权限引导、全局热键、虚拟鼠标、语音协调器
 Tests/SayDoCoreTests/  核心单元测试
-scripts/               test.sh、build_app.sh
+scripts/               test.sh、build_app.sh、run_app.sh
 docs/assets/           README 截图
 ```
 
 可选构建环境变量：`CONFIGURATION`（默认 `release`）、`SAYDO_VERSION`、`SAYDO_BUILD`、`SAYDO_SIGN_IDENTITY`（设为 `-` 可强制 ad-hoc 签名）。
+
+真机验证/测试运行时，`./scripts/run_app.sh` 会读取 `.env.local`（或 `SAYDO_ENV_FILE` 指定的文件）与当前 shell 的密钥环境变量，并强制 `SAYDO_USE_ENV_KEYS=1`；密钥值不会被打印。
 
 ## 路线图
 

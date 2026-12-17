@@ -79,6 +79,54 @@ struct SpeechBoundaryDetectorTests {
         #expect(detector.noiseFloorDb == learned)
     }
 
+    @Test("环境底噪高于初始噪声底时（真实麦克风 -44.7 dB）仍能识别停顿")
+    func ambientNoiseAboveInitialFloorStillDetectsPause() {
+        // 复现 2026-12-17 真机日志：初始噪声底 -55 dB，环境底噪 rms 0.0058（-44.7 dB）。
+        // 旧实现里底噪已高于起始阈值（-45 dB），会被一直当成「正在说话」，
+        // 噪声底又只在未说话时更新，导致 voiced 永远不释放、停顿收句永远不触发。
+        var detector = SpeechBoundaryDetector()
+        var now = 0
+        // 0.5 秒环境底噪：不应被当成说话。
+        while now < 500 {
+            detector.observe(rms: 0.0058, nowMs: now)
+            now += 40
+        }
+        #expect(!detector.hasVoiced)
+
+        // 说话 0.8 秒（rms 0.04 ≈ -28 dBFS）。
+        while now < 1300 {
+            detector.observe(rms: 0.04, nowMs: now)
+            now += 40
+        }
+        #expect(detector.hasVoiced)
+
+        // 停下后回到环境底噪：520ms 内应判定已经安静。
+        let speechEndedAt = now
+        while now < speechEndedAt + 520 {
+            detector.observe(rms: 0.0058, nowMs: now)
+            now += 40
+        }
+        #expect(detector.quiet(at: now, atLeast: 520))
+    }
+
+    @Test("说话期间底噪高于陈旧噪声底时，噪声底会向上收敛而不是卡住")
+    func noiseFloorConvergesUpwardAfterSpeech() {
+        // 模拟前 0.2 秒环境底噪还没把噪声底抬起来，用户就开始说话。
+        var detector = SpeechBoundaryDetector()
+        detector.observe(rms: 0.0058, nowMs: 0)
+        var now = 40
+        while now < 600 {
+            detector.observe(rms: 0.04, nowMs: now)
+            now += 40
+        }
+        #expect(detector.hasVoiced)
+        while now < 1600 {
+            detector.observe(rms: 0.0058, nowMs: now)
+            now += 40
+        }
+        #expect(detector.quiet(at: now, atLeast: 520))
+    }
+
     @Test("迟滞：已说话时较低的轻声仍算说话，未说话时需要更高能量才触发")
     func hysteresis() {
         // 初始噪声底 -55 dBFS：起始阈值 max(-48, -45) = -45 dBFS（rms≈0.0056）。

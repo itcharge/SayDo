@@ -76,6 +76,7 @@ enum TestFailure: Error, LocalizedError, Equatable, Sendable {
 actor RecordingExecutor: ActionExecuting {
     private(set) var actions: [PlannedAction] = []
     private(set) var dryRunFlags: [Bool] = []
+    private(set) var frames: [FrameSnapshot] = []
     private let failAtZeroBasedIndex: Int?
     private let failure: TestFailure
 
@@ -87,6 +88,7 @@ actor RecordingExecutor: ActionExecuting {
     func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws {
         actions.append(action)
         dryRunFlags.append(dryRun)
+        frames.append(frame)
         if let failAtZeroBasedIndex, actions.count - 1 == failAtZeroBasedIndex {
             throw failure
         }
@@ -94,6 +96,7 @@ actor RecordingExecutor: ActionExecuting {
 
     func recordedActions() -> [PlannedAction] { actions }
     func recordedDryRunFlags() -> [Bool] { dryRunFlags }
+    func recordedFrames() -> [FrameSnapshot] { frames }
 }
 
 actor RecoveringExecutor: ActionExecuting {
@@ -226,13 +229,17 @@ final class InMemoryAPIKeyStore: APIKeyStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: String]
     private var _saveCount = 0
+    private var _readCount = 0
 
     init(_ values: [String: String] = [:]) {
         self.values = values
     }
 
     func apiKey(for account: String) throws -> String? {
-        lock.withLock { values[account] }
+        lock.withLock {
+            _readCount += 1
+            return values[account]
+        }
     }
 
     func saveAPIKey(_ key: String, for account: String) throws {
@@ -252,6 +259,10 @@ final class InMemoryAPIKeyStore: APIKeyStore, @unchecked Sendable {
 
     func saveCount() -> Int {
         lock.withLock { _saveCount }
+    }
+
+    func readCount() -> Int {
+        lock.withLock { _readCount }
     }
 }
 
@@ -278,4 +289,18 @@ struct StaticWindowElementProvider: WindowElementProviding {
     func elements(using geometry: DisplayGeometry) async -> [AXElementSummary] {
         list
     }
+}
+
+/// 测试用前台应用来源：固定返回一个 bundle id / 名称。
+struct StaticFrontmostAppProvider: FrontmostAppProviding {
+    let bundleID: String?
+    var name: String?
+
+    init(bundleID: String?, name: String? = nil) {
+        self.bundleID = bundleID
+        self.name = name
+    }
+
+    func frontmostBundleID() async -> String? { bundleID }
+    func frontmostAppName() async -> String? { name }
 }

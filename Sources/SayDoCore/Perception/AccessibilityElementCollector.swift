@@ -59,11 +59,13 @@ public enum AccessibilityElementCollector {
     private static let maxTextInputs = 6
     private static let maxWebClickables = 16
     private static let maxRepeatedLabelCount = 2
+    /// 默认交给模型的控件清单预算（与 OpenSky 的 48 项上限对齐，覆盖计算器等按键密集窗口）。
+    public static let defaultMaxElements = 48
     private static let maxLabelCharacters = 24
     private static let secureSubrole = "AXSecureTextField"
 
     @MainActor
-    public static func collect(using geometry: DisplayGeometry, maxElements: Int = 30) -> [AXElementSummary] {
+    public static func collect(using geometry: DisplayGeometry, maxElements: Int = defaultMaxElements) -> [AXElementSummary] {
         guard AXIsProcessTrusted() else { return [] }
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
@@ -156,7 +158,7 @@ public enum AccessibilityElementCollector {
     }
 
     /// 只按“输入框优先 + 其余按位置”挑选（无网页上下文时的纯函数版本）。
-    static func select(from candidates: [AXElementSummary], maxElements: Int) -> [AXElementSummary] {
+    static func select(from candidates: [AXElementSummary], maxElements: Int = defaultMaxElements) -> [AXElementSummary] {
         selectCandidates(
             from: candidates.map { Candidate(summary: $0, inWebContent: false) },
             maxElements: maxElements

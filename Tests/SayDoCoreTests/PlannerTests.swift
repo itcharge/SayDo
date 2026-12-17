@@ -174,15 +174,23 @@ struct PlannerTests {
         #expect(request.userText.contains("再切换到通用"))
     }
 
-    @Test("系统提示词要求在前序结果上继续，并区分浏览器地址栏与网页内搜索框")
-    func systemPromptGuidesContinuationAndBrowserSearch() throws {
+    @Test("系统提示词用结构化约束代替具体应用补丁，并要求 done 给出可验证依据")
+    func systemPromptUsesStructuralConstraintsInsteadOfAppPatches() throws {
         let builder = PromptBuilder()
         let prompt = builder.systemPrompt(maxActions: 6)
+        #expect(prompt.contains("一次只做当前阶段"))
         #expect(prompt.contains("已经完成的部分不要重复"))
         #expect(prompt.contains("应用已经打开就不要再打开一次"))
-        #expect(prompt.contains("不要把浏览器地址栏当作网页搜索框"))
-        #expect(prompt.contains("站内搜索框"))
-        #expect(prompt.contains("搜索引擎结果页"))
+        #expect(prompt.contains("可验证"))
+        #expect(prompt.count < 4200, "提示词应保持精简，当前 \(prompt.count) 字符")
+        // 具体应用补丁段落（bilibili / 微信 / 飞书 / 文本编辑 / 保存对话框 / 地址栏）应已移除。
+        #expect(!prompt.contains("bilibili"))
+        #expect(!prompt.contains("微信"))
+        #expect(!prompt.contains("飞书"))
+        #expect(!prompt.contains("文本编辑"))
+        #expect(!prompt.contains("站内搜索框"))
+        #expect(!prompt.contains("地址栏"))
+        #expect(!prompt.contains("Cmd+N"))
     }
 
     @Test("系统提示词说明登录/验证弹窗处理方式与 need_user 动作")
@@ -196,14 +204,14 @@ struct PlannerTests {
         #expect(prompt.contains("作为本计划唯一的动作"))
     }
 
-    @Test("系统提示词要求聊天应用用回车发送消息，而不是猜发送按钮坐标")
-    func systemPromptGuidesChatSendWithReturn() throws {
+    @Test("系统提示词说明提交类操作优先用应用默认方式，而不是猜按钮坐标")
+    func systemPromptGuidesGenericSubmitWithoutAppPatches() throws {
         let prompt = PromptBuilder().systemPrompt(maxActions: 6)
-        #expect(prompt.contains("飞书"))
-        #expect(prompt.contains("微信"))
-        #expect(prompt.contains("\"combo\":\"return\""))
-        #expect(prompt.contains("不要靠整屏截图去猜"))
-        #expect(prompt.contains("不要重复点击同一坐标"))
+        #expect(prompt.contains("提交类操作"))
+        #expect(prompt.contains("不要靠猜"))
+        #expect(prompt.contains("默认的提交方式"))
+        #expect(!prompt.contains("飞书"))
+        #expect(!prompt.contains("微信"))
     }
 
     @Test("空语音前序上下文不输出语音段落")
