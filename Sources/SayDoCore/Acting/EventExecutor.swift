@@ -74,6 +74,10 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
         case .done, .needUser:
             return
 
+        case .tapTarget:
+            // 控件编号引用必须在进入执行器之前由循环层解析成真实坐标。
+            throw ActionExecutionError.invalidAction("控件编号引用尚未解析为坐标")
+
         case .type(let text):
             guard !text.isEmpty else {
                 throw ActionExecutionError.invalidAction("输入文本为空")

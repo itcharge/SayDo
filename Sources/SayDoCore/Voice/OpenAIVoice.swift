@@ -70,13 +70,26 @@ public struct KeychainOpenAIVoiceConfigStore: OpenAIVoiceConfigStore, @unchecked
 
     private let keyStore: any APIKeyStore
     private let defaults: UserDefaults
+    private let environment: [String: String]
 
     public init(
         keyStore: any APIKeyStore = KeychainAPIKeyStore(),
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = [:]
     ) {
         self.keyStore = keyStore
         self.defaults = defaults
+        self.environment = environment
+    }
+
+    private func environmentValue(_ names: [String]) -> String? {
+        for name in names {
+            if let value = environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !value.isEmpty {
+                return value
+            }
+        }
+        return nil
     }
 
     public func load() throws -> OpenAIVoiceConfig {
@@ -84,8 +97,14 @@ public struct KeychainOpenAIVoiceConfigStore: OpenAIVoiceConfigStore, @unchecked
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let baseURL = defaults.string(forKey: Self.baseURLDefaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let apiKey: String
+        if let value = environmentValue(["SAYDO_OPENAI_API_KEY", "OPENAI_API_KEY"]) {
+            apiKey = value
+        } else {
+            apiKey = try keyStore.apiKey(for: Self.apiKeyAccount) ?? ""
+        }
         return OpenAIVoiceConfig(
-            apiKey: try keyStore.apiKey(for: Self.apiKeyAccount) ?? "",
+            apiKey: apiKey,
             model: model.isEmpty ? OpenAIVoiceConfig.defaultModel : model,
             baseURL: baseURL.isEmpty ? OpenAIVoiceConfig.defaultBaseURL : baseURL
         )

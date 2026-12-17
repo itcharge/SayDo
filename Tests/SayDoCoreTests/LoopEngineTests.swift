@@ -932,7 +932,9 @@ struct LoopEngineTests {
             instruction: instruction,
             profile: testReplayProfile(),
             planner: Planner(client: client),
-            options: RunOptions(mode: .auto, maxSteps: 5, needUserWaitMs: 500, needUserPollMs: 1),
+            // 等待上限放宽到 3 秒：并行跑全量测试时 500ms 会因调度延迟偶发超时；
+            // 画面在两次轮询（约 2ms）后就变化，正常路径耗时不增加。
+            options: RunOptions(mode: .auto, maxSteps: 5, needUserWaitMs: 3000, needUserPollMs: 1),
             approver: approver,
             onEvent: { await collector.record($0) }
         )

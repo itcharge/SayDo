@@ -140,8 +140,6 @@ public struct PlanDecoder: Sendable {
         let prefix = "actions[\(index)]"
         switch op {
         case "tap":
-            let x = try Self.requiredNumber(dictionary["x"], field: "\(prefix).x")
-            let y = try Self.requiredNumber(dictionary["y"], field: "\(prefix).y")
             let button: MouseButton
             if let rawButton = dictionary["button"], !(rawButton is NSNull) {
                 guard let value = rawButton as? String, let parsed = MouseButton(rawValue: value) else {
@@ -155,6 +153,16 @@ public struct PlanDecoder: Sendable {
             guard count == 1 || count == 2 else {
                 throw PlanDecodingError.invalidField("\(prefix).count")
             }
+            // 优先使用控件编号引用（坐标来自辅助功能清单，精确且不受截图缩放影响）；没有 target 时才要求 x/y。
+            if let rawTarget = dictionary["target"], !(rawTarget is NSNull) {
+                let target = try Self.integer(rawTarget, field: "\(prefix).target")
+                guard (1...999).contains(target) else {
+                    throw PlanDecodingError.invalidField("\(prefix).target")
+                }
+                return .tapTarget(index: target, button: button, count: count)
+            }
+            let x = try Self.requiredNumber(dictionary["x"], field: "\(prefix).x")
+            let y = try Self.requiredNumber(dictionary["y"], field: "\(prefix).y")
             return .tap(x: x, y: y, button: button, count: count)
 
         case "type":

@@ -278,6 +278,22 @@ struct XfyunSpeechTests {
         #expect(try configStore.load() == XfyunConfig())
     }
 
+    @Test("环境变量可提供讯飞配置且不读取钥匙串")
+    func configStoreReadsEnvironment() throws {
+        let store = InMemoryAPIKeyStore()
+        let suiteName = "saydo.xfyun.env.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let environment = [
+            "XFYUN_APP_ID": "env-app",
+            "XFYUN_API_KEY": "env-key",
+            "XFYUN_API_SECRET": "env-secret",
+        ]
+        let configStore = KeychainXfyunConfigStore(keyStore: store, defaults: defaults, environment: environment)
+        #expect(try configStore.load() == XfyunConfig(appID: "env-app", apiKey: "env-key", apiSecret: "env-secret"))
+        #expect(store.readCount() == 0)
+    }
+
     @Test("不完整的配置拒绝写入")
     func configStoreRejectsIncomplete() {
         let store = InMemoryAPIKeyStore()

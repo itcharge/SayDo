@@ -6,13 +6,26 @@ public struct ReviewedAction: Sendable, Equatable {
     public let risk: RiskLevel
     public let isAllowed: Bool
     public let blockReason: String?
+    /// 本地影响评估命中的类别与控件文字（仅用于需要确认的动作展示，不改变模型输出）。
+    public let impact: ImpactKind
+    public let impactLabel: String?
 
-    public init(index: Int, action: PlannedAction, risk: RiskLevel, isAllowed: Bool, blockReason: String?) {
+    public init(
+        index: Int,
+        action: PlannedAction,
+        risk: RiskLevel,
+        isAllowed: Bool,
+        blockReason: String?,
+        impact: ImpactKind = .none,
+        impactLabel: String? = nil
+    ) {
         self.index = index
         self.action = action
         self.risk = risk
         self.isAllowed = isAllowed
         self.blockReason = blockReason
+        self.impact = impact
+        self.impactLabel = impactLabel
     }
 }
 
@@ -74,16 +87,23 @@ public struct PolicyReview: Sendable, Equatable {
 public struct PolicyEngine: Sendable {
     public let maxTextLength: Int
     public let maxScrollDelta: Double
+    public let impactEvaluator: ImpactEvaluator
 
-    public init(maxTextLength: Int = 2000, maxScrollDelta: Double = 50) {
+    public init(
+        maxTextLength: Int = 2000,
+        maxScrollDelta: Double = 50,
+        impactEvaluator: ImpactEvaluator = ImpactEvaluator()
+    ) {
         self.maxTextLength = maxTextLength
         self.maxScrollDelta = maxScrollDelta
+        self.impactEvaluator = impactEvaluator
     }
 
     public func review(
         plan: ProposedPlan,
         instruction: String,
-        requestedMode: RunMode
+        requestedMode: RunMode,
+        context: PolicyContext = PolicyContext()
     ) -> PolicyReview {
         let taskRisk = Self.classifyTask(instruction)
         let planRisk = Self.planRisk(of: plan)
@@ -93,7 +113,20 @@ public struct PolicyEngine: Sendable {
             if action.isNeedUser, plan.actions.count > 1 {
                 return block(index: index, action: action, risk: .l0, reason: "need_user 必须作为计划唯一的动作，不能和其它动作混用")
             }
-            return assess(action: action, index: index)
+            let base = assess(action: action, index: index)
+            guard base.isAllowed else { return base }
+            // 本地影响评估只能把风险调高，不能调低模型自评或结构风险。
+            let match = impactEvaluator.match(for: action, context: context)
+            let risk = max(base.risk, impactEvaluator.risk(for: match.kind))
+            return ReviewedAction(
+                index: index,
+                action: action,
+                risk: risk,
+                isAllowed: true,
+                blockReason: nil,
+                impact: match.kind,
+                impactLabel: match.label
+            )
         }
         let allAllowed = reviewed.allSatisfy(\.isAllowed)
         let hasExecutableAction = plan.executableActions.isEmpty == false
@@ -121,18 +154,33 @@ public struct PolicyEngine: Sendable {
         )
     }
 
-    /// 本计划的风险：取“模型自评 risk”与“实际输入文本的敏感关键词”的最大值，再与动作结构风险在 `maxRisk` 取最大。
+    /// 本计划的风险：取「模型自评 risk」与「输入文本里的敏感身份信息（L3）」的最大值，再与动作级风险在 `maxRisk` 取最大。
     /// 只看本步 `actions` 真正执行的操作：`note`/`summary` 常包含后续意图（如“准备保存文件”“先打开应用再发送”），
     /// 不应升级本步风险，否则普通步骤会被反复要求确认。
-    /// 模型只能如实上报更高风险来触发确认；即使模型低报，输入文本的关键词扫描仍可把危险步骤升级为需确认。
+    /// 输入文本里的普通动作词（发送/保存/删除等）不再做关键词扫描——它们由本地影响评估按控件、应用类别与换行语义判定，
+    /// 避免「输入一句话里提到发送」就被误弹确认，同时模型低报风险时仍由本地判定兜底。
     public static func planRisk(of plan: ProposedPlan) -> RiskLevel {
         var risk = plan.risk
         for action in plan.actions {
             if case .type(let text) = action, !text.isEmpty {
-                risk = max(risk, classifyTask(text))
+                risk = max(risk, sensitiveTextRisk(text))
             }
         }
         return risk
+    }
+
+    /// 输入文本里的敏感身份信息（密码/验证码/银行卡/私钥等）仍按 L3 处理；其余文本不提升风险。
+    public static func sensitiveTextRisk(_ text: String) -> RiskLevel {
+        let lower = text.lowercased()
+        if l3ChineseTerms.contains(where: { lower.contains($0) }) {
+            return .l3
+        }
+        let tokens = englishTokens(in: lower)
+        if !tokens.isEmpty,
+           matchesEnglish(tokens: tokens, words: l3EnglishWords) || containsAny(phrase: l3EnglishPhrases, tokens: tokens) {
+            return .l3
+        }
+        return .l0
     }
 
     private func assess(action: PlannedAction, index: Int) -> ReviewedAction {
@@ -156,6 +204,15 @@ public struct PolicyEngine: Sendable {
         case .tap(let x, let y, _, let count):
             if let reason = coordinateProblem(x: x, y: y) {
                 return block(index: index, action: action, risk: .l1, reason: reason)
+            }
+            guard count == 1 || count == 2 else {
+                return block(index: index, action: action, risk: .l1, reason: "点击次数只能是 1 或 2")
+            }
+            return allow(index: index, action: action, risk: .l1)
+
+        case .tapTarget(let targetIndex, _, let count):
+            guard (1...999).contains(targetIndex) else {
+                return block(index: index, action: action, risk: .l1, reason: "控件编号需在 1–999 之间")
             }
             guard count == 1 || count == 2 else {
                 return block(index: index, action: action, risk: .l1, reason: "点击次数只能是 1 或 2")

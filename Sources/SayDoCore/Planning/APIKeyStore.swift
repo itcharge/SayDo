@@ -16,7 +16,7 @@ public enum APIKeyStoreError: Error, Equatable, LocalizedError, Sendable {
         case .invalidData:
             return "钥匙串中的 API Key 数据无效。"
         case .readOnly:
-            return "该密钥来源是只读的，无法保存到其中。"
+            return "当前密钥来自环境变量（只读），无法保存到钥匙串；请修改环境变量或关闭 SAYDO_USE_ENV_KEYS。"
         }
     }
 }
@@ -142,12 +142,50 @@ public struct EnvironmentAPIKeyStore: APIKeyStore, Sendable {
             }
             return "_"
         })
-        var names: [String] = []
-        if account == ModelProfile.deepSeekFlashID {
-            names.append("DEEPSEEK_API_KEY")
+        switch account {
+        case ModelProfile.deepSeekFlashID:
+            return ["DEEPSEEK_API_KEY", "SAYDO_API_KEY_\(sanitized)"]
+        case "xfyun.apiKey":
+            return ["SAYDO_XFYUN_API_KEY", "XFYUN_API_KEY", "SAYDO_API_KEY_\(sanitized)"]
+        case "xfyun.apiSecret":
+            return ["SAYDO_XFYUN_API_SECRET", "XFYUN_API_SECRET", "SAYDO_API_KEY_\(sanitized)"]
+        case "openai.voice.apiKey":
+            return ["SAYDO_OPENAI_API_KEY", "OPENAI_API_KEY", "SAYDO_API_KEY_\(sanitized)"]
+        default:
+            return ["SAYDO_API_KEY_\(sanitized)"]
         }
-        names.append("SAYDO_API_KEY_\(sanitized)")
-        return names
+    }
+}
+
+/// 密钥存储工厂：统一决定钥匙串与环境变量的优先级。
+/// - 默认：环境变量优先（只要对应变量非空就不读取钥匙串，避免重建后弹登录钥匙串密码框）；
+///   未设置环境变量时照常读取钥匙串。
+/// - `SAYDO_USE_ENV_KEYS=1/true/yes`：完全禁用钥匙串（只读环境变量），测试/真机验证推荐。
+public enum APIKeyStoreFactory {
+    public static let environmentOnlyFlag = "SAYDO_USE_ENV_KEYS"
+
+    public static func isEnvironmentOnly(_ environment: [String: String]) -> Bool {
+        guard let raw = environment[environmentOnlyFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() else {
+            return false
+        }
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+
+    public static func make(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        keychain: any APIKeyStore = KeychainAPIKeyStore()
+    ) -> any APIKeyStore {
+        let environmentStore = EnvironmentAPIKeyStore(environment: environment)
+        if isEnvironmentOnly(environment) {
+            return environmentStore
+        }
+        return CompositeAPIKeyStore(
+            primary: keychain,
+            fallback: environmentStore,
+            preferFallback: true
+        )
     }
 }
 
@@ -155,17 +193,44 @@ public struct EnvironmentAPIKeyStore: APIKeyStore, Sendable {
 public struct CompositeAPIKeyStore: APIKeyStore, Sendable {
     public let primary: any APIKeyStore
     public let fallback: (any APIKeyStore)?
+    /// 为 true 时优先读取 fallback（环境变量）；fallback 未命中时完全不触碰 primary（钥匙串）。
+    public let preferFallback: Bool
 
-    public init(primary: any APIKeyStore, fallback: (any APIKeyStore)? = nil) {
+    public init(
+        primary: any APIKeyStore,
+        fallback: (any APIKeyStore)? = nil,
+        preferFallback: Bool = false
+    ) {
         self.primary = primary
         self.fallback = fallback
+        self.preferFallback = preferFallback
+    }
+
+    private func fallbackValue(for account: String) -> String? {
+        guard let fallback,
+              let value = try? fallback.apiKey(for: account),
+              !value.isEmpty else {
+            return nil
+        }
+        return value
     }
 
     public func apiKey(for account: String) throws -> String? {
-        if let value = try primary.apiKey(for: account), !value.isEmpty {
+        if preferFallback, let value = fallbackValue(for: account) {
             return value
         }
-        if let fallback, let value = try fallback.apiKey(for: account), !value.isEmpty {
+        do {
+            if let value = try primary.apiKey(for: account), !value.isEmpty {
+                return value
+            }
+        } catch {
+            // 钥匙串被锁定、未授权或交互被拒绝时不阻塞调用方，继续尝试环境变量兜底。
+            if let value = fallbackValue(for: account) {
+                return value
+            }
+            throw error
+        }
+        if let value = fallbackValue(for: account) {
             return value
         }
         return nil

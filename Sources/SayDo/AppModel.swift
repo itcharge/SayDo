@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import SayDoCore
@@ -90,6 +91,8 @@ final class AppModel: ObservableObject {
     private let keyStore: any APIKeyStore
     private let xfyunStore: any XfyunConfigStore
     private let openAIVoiceStore: any OpenAIVoiceConfigStore
+    /// 为 true 时只从环境变量读取密钥，启动与运行期间完全不访问钥匙串。
+    private let usesEnvironmentKeysOnly: Bool
     private let traceFileURL: URL
     private var runTask: Task<Void, Never>?
     private var activeEngine: LoopEngine?
@@ -138,13 +141,21 @@ final class AppModel: ObservableObject {
         xfyunStore: (any XfyunConfigStore)? = nil,
         openAIVoiceStore: (any OpenAIVoiceConfigStore)? = nil
     ) {
+        let environment = ProcessInfo.processInfo.environment
+        let resolvedKeyStore = keyStore ?? APIKeyStoreFactory.make(environment: environment)
         self.defaults = defaults
-        self.keyStore = keyStore ?? CompositeAPIKeyStore(
-            primary: KeychainAPIKeyStore(),
-            fallback: EnvironmentAPIKeyStore()
+        self.keyStore = resolvedKeyStore
+        self.usesEnvironmentKeysOnly = APIKeyStoreFactory.isEnvironmentOnly(environment)
+        self.xfyunStore = xfyunStore ?? KeychainXfyunConfigStore(
+            keyStore: resolvedKeyStore,
+            defaults: defaults,
+            environment: environment
         )
-        self.xfyunStore = xfyunStore ?? KeychainXfyunConfigStore(defaults: defaults)
-        self.openAIVoiceStore = openAIVoiceStore ?? KeychainOpenAIVoiceConfigStore(defaults: defaults)
+        self.openAIVoiceStore = openAIVoiceStore ?? KeychainOpenAIVoiceConfigStore(
+            keyStore: resolvedKeyStore,
+            defaults: defaults,
+            environment: environment
+        )
         self.traceFileURL = Self.makeTraceFileURL()
 
         // 从旧名称 SayClick（旧 Bundle ID）升级过来时，把旧偏好设置域里的配置复制到新域。
@@ -210,6 +221,10 @@ final class AppModel: ObservableObject {
     /// 读取旧条目可能弹出系统钥匙串授权窗口，因此放到后台线程，不阻塞主线程与启动流程；
     /// 迁移完成后刷新密钥和引擎配置状态，让界面自动显示为已配置。
     func migrateLegacyKeychainIfNeeded() {
+        guard !usesEnvironmentKeysOnly else {
+            DiagnosticLog.info("migrate", "legacy keychain migration skipped: environment key mode")
+            return
+        }
         let defaults = self.defaults
         guard !defaults.bool(forKey: LegacyKeychainMigration.completionFlagKey) else { return }
         DiagnosticLog.info("migrate", "legacy keychain migration started")
@@ -448,7 +463,11 @@ final class AppModel: ObservableObject {
             let value = try keyStore.apiKey(for: profile.keychainAccount)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             keyConfigured = !value.isEmpty
-            keyStatusMessage = keyConfigured ? "API Key 已配置（钥匙串或环境变量）" : "未配置 API Key"
+            if usesEnvironmentKeysOnly {
+                keyStatusMessage = keyConfigured ? "API Key 已配置（仅环境变量）" : "未配置 API Key（环境变量）"
+            } else {
+                keyStatusMessage = keyConfigured ? "API Key 已配置（钥匙串或环境变量）" : "未配置 API Key"
+            }
         } catch {
             keyConfigured = false
             keyStatusMessage = "读取密钥失败：\(Self.describe(error))"
@@ -714,12 +733,16 @@ final class AppModel: ObservableObject {
         currentVoiceSegmentID = voiceSegmentID
         activeModelID = profile.modelID
 
-        let planner = Planner(client: Self.makeClient(profile: profile, keyStore: keyStore), maxActions: 6)
+        let planner = Planner(
+            client: LocalFirstModelClient(inner: Self.makeClient(profile: profile, keyStore: keyStore)),
+            maxActions: 6
+        )
+        let frameSource = ScreenFrameSource(
+            maxSide: profile.imagePolicy.maxSide,
+            jpegQuality: profile.imagePolicy.jpegQuality
+        )
         let engine = LoopEngine(
-            frameSource: ScreenFrameSource(
-                maxSide: profile.imagePolicy.maxSide,
-                jpegQuality: profile.imagePolicy.jpegQuality
-            ),
+            frameSource: frameSource,
             executor: CGEventExecutor(
                 pointerOverlay: pointerOverlay,
                 onApplicationOpened: { [weak self] pid, bundle in
@@ -729,7 +752,10 @@ final class AppModel: ObservableObject {
                 }
             ),
             trace: JSONLTraceSink(fileURL: traceFileURL),
-            elementProvider: SystemWindowElementProvider()
+            elementProvider: SystemWindowElementProvider(),
+            verifier: FramePatchVerifier(frameSource: frameSource),
+            approvalGuard: FrameApprovalGuard(frameSource: frameSource, appProvider: SystemFrontmostAppProvider()),
+            appProvider: SystemFrontmostAppProvider()
         )
         activeEngine = engine
 
@@ -1497,6 +1523,9 @@ final class AppModel: ObservableObject {
             syncVoiceSegments()
         }
         DiagnosticLog.info("app", "用户点击允许这一步 run=\(currentRunID?.prefix(8) ?? "-")：收回确认 HUD 焦点并切回目标应用")
+        // 在切回目标应用之前捕获用户点「允许」瞬间的前台应用：若用户审批期间切走了应用，
+        // 这里拿到的是被切到的那个应用，审批复核据此作废计划；切回后再读会被掩盖成目标应用。
+        let observedFrontmost = observedFrontmostBundleID()
         phaseLine = "\(voiceProgressPrefix())已允许，正在切回目标应用并执行…"
         hudPhase = .running
         let refocus = refocusTargetApp
@@ -1505,9 +1534,16 @@ final class AppModel: ObservableObject {
                 await refocus()
             }
             _ = self
-            DiagnosticLog.info("app", "焦点切换完成，继续执行已批准计划")
-            continuation.resume(returning: .allowOnce)
+            DiagnosticLog.info("app", "焦点切换完成，继续执行已批准计划 observedFrontmost=\(observedFrontmost ?? "-")")
+            continuation.resume(returning: .allowing(frontmostBundleID: observedFrontmost))
         }
+    }
+
+    /// 当前前台应用的 bundle id（SayDo 自己在最前面时返回 nil，表示未观测到其它应用）。
+    private func observedFrontmostBundleID() -> String? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        if front.processIdentifier == ProcessInfo.processInfo.processIdentifier { return nil }
+        return front.bundleIdentifier
     }
 
     func denyCurrentPlan() {

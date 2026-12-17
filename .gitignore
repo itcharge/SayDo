@@ -21,6 +21,7 @@ xcuserdata/
 # Local secrets / runtime state
 .env
 .env.*
+!.env.example
 runs/
 *.log
 
