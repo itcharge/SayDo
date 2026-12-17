@@ -128,6 +128,8 @@ public actor OpenAICompatibleClient: ModelClient {
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     /// 某些中转网关不认识 DeepSeek 的 thinking 字段，成功降级后本实例记住它。
     private var thinkingFallbackDisabled = false
+    /// 某些网关/模型不支持严格 `json_schema` 输出，降级为 `json_object` 后本实例记住它。
+    private var jsonSchemaFallbackDisabled = false
 
     public init(
         profile: ModelProfile,
@@ -156,9 +158,10 @@ public actor OpenAICompatibleClient: ModelClient {
         let endpoint = try endpointURL()
         var retriesUsed = 0
         var didRetryWithoutThinking = false
+        var didRetryWithoutSchema = false
         DiagnosticLog.info(
             "model",
-            "request endpoint=\(endpoint.absoluteString) model=\(profile.modelID) image=\(request.image != nil) imageBytes=\(request.image?.jpegData.count ?? 0) maxTokens=\(request.maxOutputTokens) json=\(request.requiresJSONObject && profile.capabilities.jsonObjectMode) thinking=\(profile.thinkingParameter == .deepSeekDisabledV1 && profile.reasoning == .off && !thinkingFallbackDisabled)"
+            "request endpoint=\(endpoint.absoluteString) model=\(profile.modelID) image=\(request.image != nil) imageBytes=\(request.image?.jpegData.count ?? 0) maxTokens=\(request.maxOutputTokens) json=\(request.requiresJSONObject && (profile.capabilities.jsonObjectMode || usesJSONSchema(request))) schema=\(usesJSONSchema(request)) thinking=\(profile.thinkingParameter == .deepSeekDisabledV1 && profile.reasoning == .off && !thinkingFallbackDisabled)"
         )
 
         while true {
@@ -209,6 +212,13 @@ public actor OpenAICompatibleClient: ModelClient {
             switch response.statusCode {
             case 200..<300:
                 return try Self.parseReply(data)
+
+            case 400 where usesJSONSchema(request) && !didRetryWithoutSchema && Self.mentionsSchemaField(snippet):
+                // 网关/模型不支持严格 json_schema：降级为 json_object（若支持）重试一次。
+                DiagnosticLog.warn("model", "网关不支持 response_format: json_schema，降级后重试一次")
+                jsonSchemaFallbackDisabled = true
+                didRetryWithoutSchema = true
+                continue
 
             case 400 where includeThinking && !didRetryWithoutThinking && Self.mentionsThinkingField(snippet):
                 // 仅对该客户端实例降级一次：去掉 thinking 字段重试，不放弃 JSON 输出约束。
@@ -286,7 +296,7 @@ public actor OpenAICompatibleClient: ModelClient {
 
         DiagnosticLog.info(
             "model",
-            "stream request endpoint=\(endpoint.absoluteString) model=\(profile.modelID) image=\(request.image != nil) maxTokens=\(request.maxOutputTokens) json=\(request.requiresJSONObject && profile.capabilities.jsonObjectMode) thinking=\(includeThinking)"
+            "stream request endpoint=\(endpoint.absoluteString) model=\(profile.modelID) image=\(request.image != nil) maxTokens=\(request.maxOutputTokens) json=\(request.requiresJSONObject && (profile.capabilities.jsonObjectMode || usesJSONSchema(request))) schema=\(usesJSONSchema(request)) thinking=\(includeThinking)"
         )
 
         let streamResponse: HTTPStreamResponse
@@ -474,8 +484,23 @@ public actor OpenAICompatibleClient: ModelClient {
         if let temperature = request.temperature {
             body["temperature"] = temperature
         }
-        if request.requiresJSONObject, profile.capabilities.jsonObjectMode {
-            body["response_format"] = ["type": "json_object"]
+        if request.requiresJSONObject {
+            if usesJSONSchema(request),
+               let rawSchema = request.responseJSONSchema,
+               let schemaData = rawSchema.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: schemaData),
+               let schemaObject = parsed as? [String: Any] {
+                body["response_format"] = [
+                    "type": "json_schema",
+                    "json_schema": [
+                        "name": request.responseSchemaName,
+                        "strict": true,
+                        "schema": schemaObject,
+                    ] as [String: Any],
+                ]
+            } else if profile.capabilities.jsonObjectMode {
+                body["response_format"] = ["type": "json_object"]
+            }
         }
         if includeThinking {
             body["thinking"] = ["type": "disabled"]
@@ -617,6 +642,21 @@ public actor OpenAICompatibleClient: ModelClient {
 
     private static func mentionsThinkingField(_ text: String) -> Bool {
         text.lowercased().contains("thinking")
+    }
+
+    private static func mentionsSchemaField(_ text: String) -> Bool {
+        let lowered = text.lowercased()
+        return lowered.contains("json_schema")
+            || lowered.contains("response_format")
+            || lowered.contains("schema")
+    }
+
+    /// 本次请求是否走严格 JSON Schema（调用方要求 JSON、配置支持、请求带 schema 且没有被降级）。
+    private func usesJSONSchema(_ request: CompletionRequest) -> Bool {
+        request.requiresJSONObject
+            && profile.capabilities.jsonSchemaMode
+            && request.responseJSONSchema != nil
+            && !jsonSchemaFallbackDisabled
     }
 
     private static func retryAfterSeconds(_ header: String?) -> Double? {

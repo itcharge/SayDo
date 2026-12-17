@@ -4,9 +4,32 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
+/// 单个动作执行后的结果报告：
+/// 除了抛错以外，执行器还可以报告“动作已经发出、但确认没有生效”的可恢复情况（例如控件禁用），
+/// 让上层把原因写进历史反馈给模型换方法，而不是继续当成成功。
+public struct ActionOutcome: Sendable, Equatable {
+    /// 动作已发出但确认没有产生效果的原因。
+    public let noEffectReason: String?
+    /// 动作目标的简短描述（如 `[AXButton]「添加提醒事项」@ (545, 145)`），用于日志与反馈。
+    public let targetDescription: String?
+    /// 本次点击是否通过辅助功能动作（AXPress/AXFocus）直接触发，而不是真实指针点击。
+    /// 这类点击即使返回成功，界面也可能没有任何变化；上层据此在画面无变化时给出更明确的反馈。
+    public let viaAccessibilityAction: Bool
+
+    public init(
+        noEffectReason: String? = nil,
+        targetDescription: String? = nil,
+        viaAccessibilityAction: Bool = false
+    ) {
+        self.noEffectReason = noEffectReason
+        self.targetDescription = targetDescription
+        self.viaAccessibilityAction = viaAccessibilityAction
+    }
+}
+
 public protocol ActionExecuting: Sendable {
     /// 执行单个已通过策略校验的动作。`dryRun` 为真时只做参数复核，不注入任何事件、不等待。
-    func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws
+    func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws -> ActionOutcome
 }
 
 public enum ActionExecutionError: Error, Equatable, LocalizedError, Sendable {
@@ -55,6 +78,11 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
     /// 会让文本编辑稳定卡死在 NSDocument 串行化信号量与 NSUserActivity willSave 回调的互相等待上（AX -25204）；
     /// 任一间隔 ≥300ms 即不会触发，因此合成按键/文本动作后固定留出冷却间隔。
     public static let keyInputCooldownMilliseconds = 350
+    /// 点击后等待界面完成聚焦切换的时间；避免紧跟着的 type/key 被判定为焦点未到位。
+    public static let tapFocusSettleMilliseconds = 120
+    /// 输入前焦点校验的尝试次数与间隔：点击输入框后焦点切换可能略慢，重试几次再判定未聚焦。
+    public static let typeFocusCheckAttempts = 3
+    public static let typeFocusCheckIntervalMilliseconds = 70
     private let pointerOverlay: (any PointerOverlay)?
     private let onApplicationOpened: (@Sendable (pid_t, String?) -> Void)?
 
@@ -69,30 +97,33 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
         self.onApplicationOpened = onApplicationOpened
     }
 
-    public func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws {
+    public func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws -> ActionOutcome {
         switch action {
         case .done, .needUser:
-            return
+            return ActionOutcome()
 
         case .tapElement:
             // 元素引用必须在规划阶段由 ElementTargeting 解析为坐标；执行器只接受已解析动作。
-            guard !dryRun else { return }
+            guard !dryRun else { return ActionOutcome() }
             throw ActionExecutionError.invalidAction("元素引用未解析，无法执行")
 
         case .type(let text):
             guard !text.isEmpty else {
                 throw ActionExecutionError.invalidAction("输入文本为空")
             }
-            guard !dryRun else { return }
+            guard !dryRun else { return ActionOutcome() }
             try requireAccessibility()
             let before = await Self.focusSummary()
             // 输入前确认焦点真的在可输入控件上：点击没点中搜索框/文本框时焦点仍在网页容器或空处，
             // 此时盲打不会写入任何输入框；报可恢复错误让模型按元素清单坐标重新点击，而不是空转。
-            try Self.requireTextInputFocus()
+            // 点击后界面聚焦可能稍有延迟，短暂重试几次再判定，避免“刚点中就被判定未聚焦”。
+            try await Self.requireTextInputFocusWithRetry()
             try postUnicodeText(text)
             let after = await Self.focusSummary()
-            DiagnosticLog.info("act", "type(字数=\(text.count)) before{ \(before) } after{ \(after) }")
+            let preview = text.count > 40 ? String(text.prefix(40)) + "…" : text
+            DiagnosticLog.info("act", "type(字数=\(text.count) text=\"\(preview)\") before{ \(before) } after{ \(after) }")
             try await Self.cooldownAfterKeyboardInput()
+            return ActionOutcome()
 
         case .key(let raw):
             let combo: KeyCombo
@@ -105,13 +136,14 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
                 throw ActionExecutionError.blockedKey(combo.display)
             }
             let keyCode = try Self.keyCode(for: combo.key)
-            guard !dryRun else { return }
+            guard !dryRun else { return ActionOutcome() }
             try requireAccessibility()
             let before = await Self.focusSummary()
             try postKey(combo, keyCode: keyCode)
             let after = await Self.focusSummary()
             DiagnosticLog.info("act", "key \(combo.canonical) keyCode=\(keyCode) before{ \(before) } after{ \(after) }")
             try await Self.cooldownAfterKeyboardInput()
+            return ActionOutcome()
 
         case .tap(let x, let y, let button, let count):
             let point: CGPoint
@@ -123,7 +155,7 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
             guard count == 1 || count == 2 else {
                 throw ActionExecutionError.invalidAction("点击次数只能是 1 或 2")
             }
-            guard !dryRun else { return }
+            guard !dryRun else { return ActionOutcome() }
             try requireAccessibility()
             let before = await Self.focusSummary()
             // 虚拟鼠标先移动到目标点；系统指针保持不动，避免和用户抢鼠标。
@@ -140,6 +172,23 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
             }
             // 优先用 AX 原生动作完成点击（不移动系统指针）；AX 不支持的自绘区域才短暂借用系统指针并立即归还。
             let axOutcome = AccessibilityClicker.click(at: point, button: button, count: count)
+            let targetDescription = axOutcome.targetDescription.map { "\($0) @ (\(Int(point.x)), \(Int(point.y)))" }
+            if axOutcome.disabled {
+                // 命中的控件已禁用：点它不会有任何效果。不借用系统指针、也不当作成功，交给上层反馈“未生效”。
+                let after = await Self.focusSummary()
+                DiagnosticLog.warn(
+                    "act",
+                    "tap(display=\(frame.geometry.displayID) global=\(Int(point.x)),\(Int(point.y)) via=ax(\(axOutcome.detail)) no-effect=disabled) before{ \(before) } after{ \(after) }"
+                )
+                if let pointerOverlay {
+                    await pointerOverlay.flashPointer(kind)
+                }
+                let label = axOutcome.targetDescription ?? "坐标 (\(Int(point.x)), \(Int(point.y)))"
+                return ActionOutcome(
+                    noEffectReason: "点击目标 \(label) 当前处于禁用/不可点击状态，点击不会产生任何效果",
+                    targetDescription: targetDescription
+                )
+            }
             let via: String
             if axOutcome.handled {
                 via = "ax(\(axOutcome.detail))"
@@ -160,15 +209,19 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
             if let pointerOverlay {
                 await pointerOverlay.flashPointer(kind)
             }
+            // 点击后给界面一点时间完成聚焦/响应（输入框获得焦点、按钮触发弹层），
+            // 避免紧接着的 type/key 因为焦点还没切过去被判定为未聚焦。
+            try await Self.settleAfterTap()
             let after = await Self.focusSummary()
-            DiagnosticLog.info("act", "tap(display=\(frame.geometry.displayID) global=\(Int(point.x)),\(Int(point.y)) button=\(button) count=\(count) via=\(via)) before{ \(before) } after{ \(after) }")
+            DiagnosticLog.info("act", "tap(display=\(frame.geometry.displayID) global=\(Int(point.x)),\(Int(point.y)) button=\(button) count=\(count) via=\(via)) target=\(axOutcome.targetDescription ?? "nil") before{ \(before) } after{ \(after) }")
+            return ActionOutcome(targetDescription: targetDescription, viaAccessibilityAction: axOutcome.handled)
 
         case .openApp(let rawName):
             let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty, name.count <= 80, !name.contains("/"), !name.contains("\\") else {
                 throw ActionExecutionError.invalidAction("应用名无效")
             }
-            guard !dryRun else { return }
+            guard !dryRun else { return ActionOutcome() }
             // 打开应用走 LaunchServices，不需要辅助功能权限，也不依赖 Spotlight 快捷键。
             let before = await Self.focusSummary()
             let resolved = try await AppLauncher.open(name: name)
@@ -191,6 +244,7 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
             }
             let after = await Self.focusSummary()
             DiagnosticLog.info("act", "open(name=\"\(name)\" bundle=\(resolved.bundleIdentifier ?? "nil") path=\(resolved.url.path)) before{ \(before) } after{ \(after) }")
+            return ActionOutcome(targetDescription: "打开应用「\(name)」")
 
         case .menu(let rawPath):
             let path = rawPath.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -202,7 +256,7 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
                   }) else {
                 throw ActionExecutionError.invalidAction("菜单路径无效")
             }
-            guard !dryRun else { return }
+            guard !dryRun else { return ActionOutcome() }
             try requireAccessibility()
             let before = await Self.focusSummary()
             // 通过辅助功能直接触发菜单项：不注入任何快捷键，不猜坐标。
@@ -218,6 +272,7 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
                 throw ActionExecutionError.menuInvocationFailed(outcome.detail)
             }
             DiagnosticLog.info("act", "menu(path=\"\(pathText)\" app=\(appText) via=ax(\(outcome.detail))) before{ \(before) } after{ \(after) }")
+            return ActionOutcome(targetDescription: "菜单「\(pathText)」")
 
         case .scroll(let x, let y, let dx, let dy):
             let point: CGPoint
@@ -229,7 +284,7 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
             guard dx != 0 || dy != 0 else {
                 throw ActionExecutionError.invalidAction("滚动量不能同时为 0")
             }
-            guard !dryRun else { return }
+            guard !dryRun else { return ActionOutcome() }
             try requireAccessibility()
             let before = await Self.focusSummary()
             if let pointerOverlay {
@@ -244,17 +299,19 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
             }
             let after = await Self.focusSummary()
             DiagnosticLog.info("act", "scroll(global=\(Int(point.x)),\(Int(point.y)) dx=\(dx) dy=\(dy) via=pointer-borrow) before{ \(before) } after{ \(after) }")
+            return ActionOutcome()
 
         case .wait(let ms):
             guard (50...3000).contains(ms) else {
                 throw ActionExecutionError.invalidAction("等待时长超出范围")
             }
-            guard !dryRun else { return }
+            guard !dryRun else { return ActionOutcome() }
             do {
                 try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
             } catch {
                 throw ActionExecutionError.cancelled
             }
+            return ActionOutcome()
         }
     }
 
@@ -404,6 +461,15 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
         }
     }
 
+    /// 点击后到下一个动作（通常是输入）之间的短暂稳定时间：等界面完成焦点切换/弹层出现。
+    private static func settleAfterTap() async throws {
+        do {
+            try await Task.sleep(nanoseconds: UInt64(tapFocusSettleMilliseconds) * 1_000_000)
+        } catch {
+            throw ActionExecutionError.cancelled
+        }
+    }
+
     private func postKey(_ combo: KeyCombo, keyCode: CGKeyCode) throws {
         let source = makeSource()
         var flags: CGEventFlags = []
@@ -483,6 +549,31 @@ public struct CGEventExecutor: ActionExecuting, Sendable {
         guard error == .success, let role else { return nil }
         guard !AccessibilityElementCollector.textInputRoles.contains(role) else { return nil }
         return role
+    }
+
+    /// 输入前焦点校验：焦点切换可能比点击事件稍晚生效，失败时短暂等待后重试几次。
+    private static func requireTextInputFocusWithRetry() async throws {
+        var lastError: ActionExecutionError?
+        for attempt in 0..<typeFocusCheckAttempts {
+            do {
+                try requireTextInputFocus()
+                if attempt > 0 {
+                    DiagnosticLog.info("act", "type focus ready after \(attempt) retries")
+                }
+                return
+            } catch let error as ActionExecutionError {
+                lastError = error
+                guard attempt < typeFocusCheckAttempts - 1 else { break }
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(typeFocusCheckIntervalMilliseconds) * 1_000_000)
+                } catch {
+                    throw ActionExecutionError.cancelled
+                }
+            }
+        }
+        if let lastError {
+            throw lastError
+        }
     }
 
     private static func requireTextInputFocus() throws {

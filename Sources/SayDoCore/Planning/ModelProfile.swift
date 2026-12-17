@@ -4,6 +4,9 @@ import Security
 public struct ModelCapabilities: Codable, Sendable, Equatable {
     public var vision: Bool
     public var jsonObjectMode: Bool
+    /// 支持严格 JSON Schema 输出（response_format: json_schema, strict: true）。
+    /// 不支持该字段的模型/网关可关闭，自动退回 json_object。
+    public var jsonSchemaMode: Bool
     /// 预留能力位：当前阶段不依赖流式输出。
     public var streaming: Bool
     /// 预留能力位：为未来原生音视频流式模型选型。
@@ -12,13 +15,38 @@ public struct ModelCapabilities: Codable, Sendable, Equatable {
     public init(
         vision: Bool = true,
         jsonObjectMode: Bool = true,
+        jsonSchemaMode: Bool = false,
         streaming: Bool = false,
         audioStreaming: Bool = false
     ) {
         self.vision = vision
         self.jsonObjectMode = jsonObjectMode
+        self.jsonSchemaMode = jsonSchemaMode
         self.streaming = streaming
         self.audioStreaming = audioStreaming
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case vision, jsonObjectMode, jsonSchemaMode, streaming, audioStreaming
+    }
+
+    /// 兼容旧版本保存的配置：新增的 jsonSchemaMode 缺失时按 false 处理。
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.vision = try container.decodeIfPresent(Bool.self, forKey: .vision) ?? true
+        self.jsonObjectMode = try container.decodeIfPresent(Bool.self, forKey: .jsonObjectMode) ?? true
+        self.jsonSchemaMode = try container.decodeIfPresent(Bool.self, forKey: .jsonSchemaMode) ?? false
+        self.streaming = try container.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
+        self.audioStreaming = try container.decodeIfPresent(Bool.self, forKey: .audioStreaming) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(vision, forKey: .vision)
+        try container.encode(jsonObjectMode, forKey: .jsonObjectMode)
+        try container.encode(jsonSchemaMode, forKey: .jsonSchemaMode)
+        try container.encode(streaming, forKey: .streaming)
+        try container.encode(audioStreaming, forKey: .audioStreaming)
     }
 }
 

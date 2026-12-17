@@ -21,6 +21,10 @@ public struct CompletionRequest: Sendable, Equatable {
     public let requiresJSONObject: Bool
     public let maxOutputTokens: Int
     public let temperature: Double?
+    /// 严格 JSON Schema（序列化后的 JSON 字符串）；模型配置开启 jsonSchemaMode 时随
+    /// `response_format: {type: "json_schema", json_schema: {name, strict: true, schema}}` 发送。
+    public let responseJSONSchema: String?
+    public let responseSchemaName: String
 
     public init(
         system: String,
@@ -28,7 +32,9 @@ public struct CompletionRequest: Sendable, Equatable {
         image: ImagePayload?,
         requiresJSONObject: Bool,
         maxOutputTokens: Int,
-        temperature: Double? = 0
+        temperature: Double? = 0,
+        responseJSONSchema: String? = nil,
+        responseSchemaName: String = "saydo_plan"
     ) {
         self.system = system
         self.userText = userText
@@ -36,6 +42,8 @@ public struct CompletionRequest: Sendable, Equatable {
         self.requiresJSONObject = requiresJSONObject
         self.maxOutputTokens = maxOutputTokens
         self.temperature = temperature
+        self.responseJSONSchema = responseJSONSchema
+        self.responseSchemaName = responseSchemaName
     }
 }
 

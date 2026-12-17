@@ -57,6 +57,61 @@ struct AccessibilityElementCollectorTests {
         #expect(selected.count <= 24)
     }
 
+    @Test("已有条目标题单独成组保留，不占输入控件名额，也不会被标成输入控件")
+    func editableItemsAreKeptSeparatelyFromInputs() {
+        var candidates: [AXElementSummary] = [
+            .init(role: "AXTextField", label: "搜索框", isTextInput: true, normalizedX: 980, normalizedY: 190),
+            .init(role: "AXButton", label: "添加提醒事项", isTextInput: false, normalizedX: 740, normalizedY: 183),
+        ]
+        // 侧边栏与条目列表里一堆 AXTextField（值就是标题）：旧逻辑会把它们当输入控件并挤满名额，
+        // 真正要改的目标「新建待办」反而被 maxTextInputs 截掉。
+        for i in 0..<8 {
+            candidates.append(.init(
+                role: "AXTextField",
+                label: "列表\(i)",
+                isTextInput: false,
+                isEditableItem: true,
+                normalizedX: 720,
+                normalizedY: 480 + i * 36
+            ))
+        }
+        candidates.append(.init(
+            role: "AXTextField",
+            label: "新建待办",
+            isTextInput: false,
+            isEditableItem: true,
+            normalizedX: 940,
+            normalizedY: 483
+        ))
+        let selected = AccessibilityElementCollector.select(from: candidates, maxElements: 20)
+        #expect(selected.first?.label == "搜索框" && selected.first?.isTextInput == true)
+        #expect(!selected.contains { $0.isTextInput && $0.isEditableItem })
+        #expect(selected.contains { $0.label == "新建待办" && $0.isEditableItem })
+        #expect(selected.contains { $0.label == "添加提醒事项" && !$0.isEditableItem })
+        #expect(selected.filter(\.isEditableItem).count == 9)
+    }
+
+    @Test("给模型的元素清单把条目标题标成双击可编辑，而不是可等待输入的输入控件")
+    func promptMarksEditableItems() {
+        let builder = PromptBuilder()
+        let elements: [AXElementSummary] = [
+            .init(role: "AXTextField", label: "输入框", isTextInput: true, normalizedX: 820, normalizedY: 240),
+            .init(role: "AXTextField", label: "新建待办", isTextInput: false, isEditableItem: true, normalizedX: 940, normalizedY: 483),
+        ]
+        let text = builder.userText(
+            instruction: "把新建待办改名为买牛奶",
+            frame: testFrame(),
+            history: [],
+            windowElements: elements
+        )
+        #expect(text.contains("#1 [AXTextField] \"输入框\" @ (820, 240)（输入控件）"))
+        #expect(text.contains("#2 [AXTextField] \"新建待办\" @ (940, 483)（条目名称，单击选中，双击(count=2)才进入编辑）"))
+        let system = builder.systemPrompt(maxActions: 4)
+        #expect(system.contains("条目名称"))
+        #expect(system.contains("count=2"))
+        #expect(system.contains("新建待办"))
+    }
+
     @Test("元素文字单行化、去控制字符并截断到 24 字")
     func sanitizesLabels() {
         #expect(AccessibilityElementCollector.sanitizedLabel("  搜索\n\t 视频站  ") == "搜索 视频站")

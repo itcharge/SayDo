@@ -222,17 +222,27 @@ struct HUDView: View {
             phaseSubtitle = "稍候整理结果"
         }
         let active = voice.phase == .listening || voice.phase == .preparing || voice.phase == .finalizing
+        // 聆听中某个分句执行完/失败后，把结果直接显示在语音 HUD 标题上（仍在聆听、但不弹结果卡），
+        // 让用户在当前停留的画面上就能看到「任务完成 · 已在提醒事项中新建待办“买牛奶”」。
+        let recentOutcome: (title: String, detail: String, succeeded: Bool)? = {
+            guard !model.isRunning, !model.outcomeTitle.isEmpty else { return nil }
+            return (model.outcomeTitle, model.outcomeDetail, model.outcomeSucceeded)
+        }()
+        let shownTitle = recentOutcome?.title ?? phaseTitle
+        let shownSubtitle = recentOutcome?.detail ?? phaseSubtitle
+        let subtitleTint: Color = recentOutcome.map { $0.succeeded ? Theme.green : Theme.orange } ?? Theme.dim
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 BrandOrb(size: 30, active: active)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(phaseTitle)
+                    Text(shownTitle)
                         .font(Theme.heading)
-                    Text(phaseSubtitle)
+                    Text(shownSubtitle)
                         .font(Theme.detail)
-                        .foregroundStyle(Theme.dim)
+                        .foregroundStyle(subtitleTint)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 Spacer(minLength: 8)
                 if voice.elapsedMs > 0 {
@@ -327,6 +337,7 @@ struct HUDView: View {
         case .completed: return "checkmark.circle.fill"
         case .failed: return "xmark.octagon.fill"
         case .cancelled: return "minus.circle"
+        case .merged: return "arrow.triangle.merge"
         }
     }
 
@@ -338,6 +349,7 @@ struct HUDView: View {
         case .completed: return Theme.green
         case .failed: return Theme.red
         case .cancelled: return Theme.dim
+        case .merged: return Theme.accent
         }
     }
 
@@ -349,6 +361,7 @@ struct HUDView: View {
         case .completed: return "已完成"
         case .failed: return "失败"
         case .cancelled: return "已取消"
+        case .merged: return "已并入当前指令"
         }
     }
 

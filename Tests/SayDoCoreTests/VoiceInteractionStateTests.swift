@@ -233,6 +233,44 @@ struct VoiceInteractionStateTests {
         #expect(effects.contains(.commitSegment("打开浏览器")))
     }
 
+    @Test("高底噪抖动环境停顿仍会请求收句，不需要等识别器服务端超时自动 final")
+    func silenceFlushWorksUnderJitteryHighAmbientNoise() {
+        var state = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
+        let levels: [Float] = [0.0071, 0.0065, 0.004, 0.0075, 0.0035, 0.006, 0.0045, 0.007]
+        var idx = 0
+        func noise() -> Float {
+            defer { idx += 1 }
+            return levels[idx % levels.count]
+        }
+        var now = 200
+        // 1.2s 抖动底噪（会误触发 voiced）。
+        while now < 1400 {
+            _ = state.audioRMS(noise(), nowMs: now)
+            now += 40
+        }
+        _ = state.partial(text: "打开提醒事项", nowMs: 1450)
+        // 说话 600ms。
+        while now < 2000 {
+            _ = state.audioRMS(0.03, nowMs: now)
+            now += 40
+        }
+        // 停顿：底噪继续送入，应在 1.6 秒内请求收句（flushPhrase），而不是一直等到服务端 final。
+        let pauseStart = now
+        var flushedAt: Int?
+        while now < pauseStart + 2000 {
+            let effects = state.audioRMS(noise(), nowMs: now)
+            if effects.contains(.flushPhrase) {
+                flushedAt = now
+                break
+            }
+            now += 40
+        }
+        #expect(flushedAt != nil, "停顿后应发 flushPhrase 请求识别器收句")
+        if let flushedAt {
+            #expect(flushedAt - pauseStart <= 1600)
+        }
+    }
+
     @Test("引擎支持收句时：停顿只请求收句，用识别器最终结果按标点拆句")
     func silenceFlushRequestsPhraseFinal() {
         var state = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
@@ -268,6 +306,33 @@ struct VoiceInteractionStateTests {
         #expect(effects.contains(.captureEnded(notice: nil, timedOut: false)))
     }
 
+    @Test("环境底噪较高时语音仍能触发静音收句")
+    func silenceFlushWithHighAmbientNoise() {
+        var state = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
+        // 模拟 23:03 日志现场：持续底噪 rms≈0.006（约 -44 dBFS）明显高于旧的 -48 dBFS 下限，
+        // 旧逻辑会一直处于 voiced，静音边界永远不成立，分句从不提交给模型。
+        var now = 10
+        for _ in 0..<40 {
+            _ = state.audioRMS(0.006, nowMs: now)
+            now += 40
+        }
+        _ = state.partial(text: "打开提醒事项", nowMs: now)
+        var i = 0
+        while i < 25 {
+            _ = state.audioRMS(i % 2 == 0 ? 0.03 : 0.07, nowMs: now)
+            now += 40
+            i += 1
+        }
+        let speechEnd = now - 40
+        var effects: [VoiceCaptureEffect] = []
+        while now < speechEnd + 700 {
+            effects += state.audioRMS(0.006, nowMs: now)
+            now += 40
+        }
+        #expect(state.committed.isEmpty)
+        #expect(effects.contains(.flushPhrase))
+    }
+
     @Test("收句后尾句为空时结束聆听正常完成，不提示最后一段没听清")
     func phraseFinalThenEmptyTailEndsCleanly() {
         var state = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
@@ -281,6 +346,50 @@ struct VoiceInteractionStateTests {
         let effects = state.final(text: "", nowMs: 1400)
         #expect(effects == [.captureEnded(notice: nil, timedOut: false)])
         #expect(state.phase == .idle)
+    }
+
+    @Test("短尾句并入上一句，不拆出不完整指令")
+    func shortTailCoalescesIntoPreviousClause() {
+        var state = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
+        _ = state.partial(text: "再创建一个新的待办", nowMs: 200)
+        _ = state.audioRMS(0.1, nowMs: 500)
+        _ = state.audioRMS(0.1, nowMs: 540)
+        #expect(state.audioRMS(0.0005, nowMs: 1060) == [.flushPhrase])
+        let commits = state.phraseFinal(text: "再创建一个新的待办，明天提。", nowMs: 1200)
+        #expect(commits == [.commitSegment("再创建一个新的待办，明天提")])
+        #expect(state.committed == ["再创建一个新的待办，明天提"])
+
+        // final 路径同样合并短尾句。
+        var finalState = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
+        _ = finalState.partial(text: "再创建一个新的待办", nowMs: 200)
+        _ = finalState.finishListening(nowMs: 300)
+        let effects = finalState.final(text: "再创建一个新的待办，明天提。", nowMs: 400)
+        #expect(effects.contains(.commitSegment("再创建一个新的待办，明天提")))
+        #expect(!effects.contains(.commitSegment("明天提")))
+    }
+
+    @Test("补充从句并入前一分句，不拆成前后无关的两条指令")
+    func complementClauseCoalescesIntoPrevious() {
+        // 「创建一个待办，叫买牛奶」：识别引擎的逗号不代表换任务，拆开就变成
+        // 「创建一个待办」（缺宾语）和「叫买牛奶」（孤立片段）。
+        var state = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
+        _ = state.partial(text: "创建一个待办", nowMs: 200)
+        _ = state.audioRMS(0.1, nowMs: 500)
+        _ = state.audioRMS(0.1, nowMs: 540)
+        #expect(state.audioRMS(0.0005, nowMs: 1060) == [.flushPhrase])
+        let commits = state.phraseFinal(text: "创建一个待办，叫买牛奶。", nowMs: 1200)
+        #expect(commits == [.commitSegment("创建一个待办，叫买牛奶")])
+
+        // final 路径同样合并。
+        var finalState = startedState(tuning: VoiceTuning(phraseFinalizationEnabled: true))
+        _ = finalState.partial(text: "创建一个待办", nowMs: 200)
+        _ = finalState.finishListening(nowMs: 300)
+        let effects = finalState.final(text: "创建一个待办，叫买牛奶。", nowMs: 400)
+        #expect(effects.contains(.commitSegment("创建一个待办，叫买牛奶")))
+        #expect(!effects.contains(.commitSegment("叫买牛奶")))
+
+        // 真正的两个独立动作仍然拆开。
+        #expect(VoiceInteractionState.coalesceComplementClauses(["打开浏览器", "打开哔哩哔哩"]) == ["打开浏览器", "打开哔哩哔哩"])
     }
 
     @Test("请求收句后来不及等最终结果就结束聆听：final 仍按标点拆句提交")
@@ -312,6 +421,7 @@ struct VoiceInteractionStateTests {
     @Test("收句结果超过最大分句数时停止采集")
     func phraseFinalRespectsMaxSegments() {
         var state = startedState(tuning: VoiceTuning(maxSegments: 2, phraseFinalizationEnabled: true))
+        _ = state.partial(text: "打开浏览器", nowMs: 200)
         _ = state.audioRMS(0.1, nowMs: 500)
         _ = state.audioRMS(0.1, nowMs: 540)
         #expect(state.audioRMS(0.0005, nowMs: 1060) == [.flushPhrase])
@@ -606,6 +716,73 @@ struct VoiceSessionQueueTests {
         #expect(queue.cumulativeInstruction(upTo: UUID()) == "")
     }
 
+    @Test("未完成/被取代的片段拼进最新一段的指令，不孤立执行尾片段")
+    func pendingInstructionIncludesUnfinishedFragments() {
+        var queue = VoiceSessionQueue()
+        let first = queue.enqueue("打开提醒事项")
+        let second = queue.enqueue("创建一个待办")
+        let third = queue.enqueue("叫买牛奶")
+        #expect(queue.pendingInstruction(upTo: first) == "打开提醒事项")
+
+        queue.markRunning(first)
+        queue.markCompleted(first, detail: "已打开")
+        #expect(queue.pendingInstruction(upTo: second) == "创建一个待办")
+
+        // 第二段正在执行时被第三段（最新语音）取代：第三段应带着第二段的半句一起执行。
+        queue.markRunning(second)
+        queue.markCancelled(second, detail: "已被最新语音取代")
+        #expect(queue.pendingInstruction(upTo: third) == "创建一个待办，叫买牛奶")
+
+        // 第三段完成后，后续新指令不再拼接旧内容。
+        queue.markRunning(third)
+        queue.markCompleted(third, detail: "已创建")
+        let fourth = queue.enqueue("把第一个标记完成")
+        #expect(queue.pendingInstruction(upTo: fourth) == "把第一个标记完成")
+    }
+
+    @Test("并入当前任务的分句随当前任务一起执行，不再单独拼接或排队")
+    func mergedSegmentIsAbsorbedIntoRunningTask() {
+        var queue = VoiceSessionQueue()
+        let first = queue.enqueue("打开提醒事项")
+        let second = queue.enqueue("创建一个待办")
+        let third = queue.enqueue("叫买牛奶")
+        queue.markRunning(first)
+        queue.markCompleted(first, detail: "已打开")
+        queue.markRunning(second)
+        // 第三段并入第二段（运行中转向）：第二段按「创建一个待办，叫买牛奶」执行。
+        #expect(queue.pendingInstruction(upTo: third) == "创建一个待办，叫买牛奶")
+        queue.markMerged(third, detail: "已并入当前任务指令")
+        #expect(queue.activeID == second)
+        #expect(queue.nextQueued == nil)
+        #expect(queue.segments[2].status == .merged)
+        #expect(queue.segments[2].status.isTerminal)
+
+        // 当前任务完成后，新的一段从已完成任务（含并入它的片段）之后开始。
+        queue.markCompleted(second, detail: "已创建待办「买牛奶」")
+        let fourth = queue.enqueue("再创建一个待办，叫退烧药")
+        #expect(queue.pendingInstruction(upTo: fourth) == "再创建一个待办，叫退烧药")
+    }
+
+    @Test("追问/元话语（你在干什么、好了吗）不并入任务指令")
+    func followUpQuestionsExcludedFromPendingInstruction() {
+        var queue = VoiceSessionQueue()
+        let first = queue.enqueue("打开提醒事项")
+        let second = queue.enqueue("新建一个待办")
+        let third = queue.enqueue("代办名叫买牛奶")
+        let fourth = queue.enqueue("你在干什么")
+        queue.markRunning(first)
+        queue.markCompleted(first, detail: "已打开")
+        queue.markRunning(second)
+        #expect(queue.pendingInstruction(upTo: third) == "新建一个待办，代办名叫买牛奶")
+        #expect(queue.pendingInstruction(upTo: fourth) == "新建一个待办，代办名叫买牛奶")
+
+        #expect(VoiceSessionQueue.isFollowUpQuestion("你在干什么"))
+        #expect(VoiceSessionQueue.isFollowUpQuestion("你还在做这个事吗"))
+        #expect(VoiceSessionQueue.isFollowUpQuestion("好了吗"))
+        #expect(!VoiceSessionQueue.isFollowUpQuestion("新建一个待办"))
+        #expect(!VoiceSessionQueue.isFollowUpQuestion("把第一个提醒标记为完成"))
+    }
+
     @Test("前序执行情况上下文包含每段结果，且不包含当前段与后续排队段")
     func priorContextCarriesResultsOfPreviousSegments() {
         var queue = VoiceSessionQueue()
@@ -687,6 +864,18 @@ struct VoiceSessionQueueTests {
         let replacement = queue.enqueue("打开设置")
         #expect(queue.nextQueued?.id == replacement)
         _ = third
+    }
+
+    @Test("口头语片段被剔除，不会当成新指令触发转向")
+    func stripsFillerUtterances() {
+        #expect(VoiceSessionQueue.stripFillers("嗯") == "")
+        #expect(VoiceSessionQueue.stripFillers("嗯。") == "")
+        #expect(VoiceSessionQueue.stripFillers("啊，哦，呃。") == "")
+        #expect(VoiceSessionQueue.stripFillers("嗯，新建待办重命名为买牛奶。") == "新建待办重命名为买牛奶")
+        #expect(VoiceSessionQueue.stripFillers("把新建待办改名为买牛奶，嗯") == "把新建待办改名为买牛奶")
+        #expect(VoiceSessionQueue.stripFillers("创建一个待办") == "创建一个待办")
+        // 「吗/吧/了」是正常语气词，不能当口头语删掉。
+        #expect(VoiceSessionQueue.stripFillers("你完成了吗") == "你完成了吗")
     }
 
     @Test("只取消排队分句时不影响等待确认的当前分句")

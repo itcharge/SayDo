@@ -7,9 +7,11 @@ private actor BlockingModelClient: ModelClient {
     private var startedContinuation: CheckedContinuation<Void, Never>?
     private var started = false
     private(set) var requestCount = 0
+    private(set) var requests: [CompletionRequest] = []
 
     func complete(_ request: CompletionRequest) async throws -> CompletionReply {
         requestCount += 1
+        requests.append(request)
         started = true
         startedContinuation?.resume()
         startedContinuation = nil
@@ -17,6 +19,8 @@ private actor BlockingModelClient: ModelClient {
             replyContinuation = continuation
         }
     }
+
+    func recordedRequests() -> [CompletionRequest] { requests }
 
     func waitUntilStarted() async {
         if started { return }
@@ -67,6 +71,127 @@ private actor SettlingFrameSource: FrameProviding {
 @Suite("运行状态机")
 struct LoopEngineTests {
     private let instruction = "在文本编辑里输入 hello"
+
+    /// 测试里让「模型 / 审批器 / 执行器」在运行中途拿到引擎并触发运行中转向。
+    private actor SteeringEngineBox {
+        private var engine: LoopEngine?
+        func set(_ engine: LoopEngine) { self.engine = engine }
+        func current() -> LoopEngine? { engine }
+    }
+
+    /// 第一次请求模型时触发转向（模拟「模型生成期间用户又补充了一句」），后续按脚本回复。
+    private actor SteeringOnFirstRequestClient: ModelClient {
+        private let box: SteeringEngineBox
+        private let steerInstruction: String
+        private let steerNote: String?
+        private var replies: [CompletionReply]
+        private(set) var requests: [CompletionRequest] = []
+
+        init(box: SteeringEngineBox, steerInstruction: String, steerNote: String? = nil, replies: [CompletionReply]) {
+            self.box = box
+            self.steerInstruction = steerInstruction
+            self.steerNote = steerNote
+            self.replies = replies
+        }
+
+        func complete(_ request: CompletionRequest) async throws -> CompletionReply {
+            requests.append(request)
+            let index = requests.count - 1
+            if index == 0, let engine = await box.current() {
+                await engine.redirectCurrentRun(instruction: steerInstruction, note: steerNote)
+            }
+            return replies[min(index, replies.count - 1)]
+        }
+
+        func recordedRequests() -> [CompletionRequest] { requests }
+    }
+
+    /// 在第 N 次请求模型时触发转向（模拟「执行了几步之后用户又补充了一句」）。
+    private actor SteeringAtRequestIndexClient: ModelClient {
+        private let box: SteeringEngineBox
+        private let steerAtZeroBasedRequest: Int
+        private let steerInstruction: String
+        private var replies: [CompletionReply]
+        private(set) var requests: [CompletionRequest] = []
+
+        init(box: SteeringEngineBox, steerAtZeroBasedRequest: Int, steerInstruction: String, replies: [CompletionReply]) {
+            self.box = box
+            self.steerAtZeroBasedRequest = steerAtZeroBasedRequest
+            self.steerInstruction = steerInstruction
+            self.replies = replies
+        }
+
+        func complete(_ request: CompletionRequest) async throws -> CompletionReply {
+            requests.append(request)
+            let index = requests.count - 1
+            if index == steerAtZeroBasedRequest, let engine = await box.current() {
+                await engine.redirectCurrentRun(instruction: steerInstruction, note: nil)
+            }
+            return replies[min(index, replies.count - 1)]
+        }
+
+        func recordedRequests() -> [CompletionRequest] { requests }
+    }
+
+    /// 模拟通过辅助功能动作（AXPress/AXFocus）触发、但界面无可见变化的点击执行器。
+    private actor AXPressExecutor: ActionExecuting {
+        private(set) var actions: [PlannedAction] = []
+
+        func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws -> ActionOutcome {
+            actions.append(action)
+            return ActionOutcome(targetDescription: "[AXButton]「添加提醒事项」@ (544, 145)", viaAccessibilityAction: true)
+        }
+
+        func recordedActions() -> [PlannedAction] { actions }
+    }
+
+    /// 等待第一次确认时触发转向（模拟「等待确认期间用户又补充了一句」），随后按脚本给出决定。
+    private actor SteeringOnApprovalApprover: PlanApproving {
+        private let box: SteeringEngineBox
+        private let steerInstruction: String
+        private var decisions: [ApprovalDecision]
+        private(set) var requests: [ApprovalRequest] = []
+
+        init(box: SteeringEngineBox, steerInstruction: String, decisions: [ApprovalDecision]) {
+            self.box = box
+            self.steerInstruction = steerInstruction
+            self.decisions = decisions
+        }
+
+        func requestApproval(_ request: ApprovalRequest) async -> ApprovalDecision {
+            requests.append(request)
+            let index = requests.count - 1
+            if index == 0, let engine = await box.current() {
+                await engine.redirectCurrentRun(instruction: steerInstruction, note: nil)
+            }
+            guard index < decisions.count else { return .deny }
+            return decisions[index]
+        }
+
+        func requestedCount() -> Int { requests.count }
+    }
+
+    /// 第一个动作执行完时触发转向（模拟「动作执行期间用户又补充了一句」）。
+    private actor SteeringAfterFirstActionExecutor: ActionExecuting {
+        private let box: SteeringEngineBox
+        private let steerInstruction: String
+        private(set) var actions: [PlannedAction] = []
+
+        init(box: SteeringEngineBox, steerInstruction: String) {
+            self.box = box
+            self.steerInstruction = steerInstruction
+        }
+
+        func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws -> ActionOutcome {
+            actions.append(action)
+            if actions.count == 1, let engine = await box.current() {
+                await engine.redirectCurrentRun(instruction: steerInstruction, note: nil)
+            }
+            return ActionOutcome()
+        }
+
+        func recordedActions() -> [PlannedAction] { actions }
+    }
 
     private func tapJSON() -> String {
         validPlanJSON(actions: #"{"op":"tap","x":500,"y":500},{"op":"type","text":"hello"}"#)
@@ -792,13 +917,15 @@ struct LoopEngineTests {
         #expect(await client.recordedRequests().isEmpty)
     }
 
-    @Test("画面未变化且模型重复同一计划时，在第二次确认前停止")
+    @Test("画面未变化且模型重复同一计划时，两次反馈后停止")
     func repeatedPlanOnUnchangedScreenStops() async throws {
-        let frames = ScriptedFrameSource(frames: [testFrame(sequence: 1), testFrame(sequence: 2), testFrame(sequence: 3)])
+        let frames = ScriptedFrameSource(frames: [
+            testFrame(sequence: 1), testFrame(sequence: 2), testFrame(sequence: 3), testFrame(sequence: 4),
+        ])
         let executor = RecordingExecutor()
-        let approver = ScriptedApprover([.allowOnce, .allowOnce, .allowOnce])
+        let approver = ScriptedApprover([.allowOnce, .allowOnce, .allowOnce, .allowOnce])
         let samePlan = validPlanJSON(actions: #"{"op":"tap","x":100,"y":100}"#)
-        let client = ReplayModelClient(scriptedJSON: [samePlan, samePlan, samePlan])
+        let client = ReplayModelClient(scriptedJSON: [samePlan, samePlan, samePlan, samePlan])
         let engine = LoopEngine(frameSource: frames, executor: executor)
 
         let outcome = await engine.run(
@@ -817,17 +944,19 @@ struct LoopEngineTests {
         } else {
             Issue.record("应当因重复计划停止，实际：\(outcome.status)")
         }
-        #expect(outcome.steps == 3)
-        #expect(outcome.planCount == 3)
+        #expect(outcome.steps == 4)
+        #expect(outcome.planCount == 4)
         #expect(outcome.executedActions == 1)
         #expect(await approver.requestedCount() == 1)
-        #expect(await frames.recordedCaptureCount() == 3)
+        #expect(await frames.recordedCaptureCount() == 4)
         #expect(await executor.recordedActions() == [.tap(x: 100, y: 100, button: .left, count: 1)])
         #expect(await client.remainingCount() == 0)
         let requests = await client.recordedRequests()
-        #expect(requests.count == 3)
+        #expect(requests.count == 4)
         #expect(requests[2].userText.contains("已跳过这次执行"), "首次重复应先反馈给模型再给一次机会")
+        #expect(requests[2].userText.contains("第 1/2 次提醒"))
         #expect(requests[2].userText.contains("点击 (100, 100)"))
+        #expect(requests[3].userText.contains("第 2/2 次提醒"), "第二次重复仍先反馈并跳过执行，达到反馈上限后才停止")
     }
 
     @Test("画面连续未变化时第三步不再请求确认并停止")
@@ -879,11 +1008,12 @@ struct LoopEngineTests {
             testFrame(sequence: 2, imageData: Data([0x02])),
             testFrame(sequence: 3, imageData: Data([0x03])),
             testFrame(sequence: 4, imageData: Data([0x04])),
+            testFrame(sequence: 5, imageData: Data([0x05])),
         ])
         let executor = RecordingExecutor()
-        let approver = ScriptedApprover([.allowOnce, .allowOnce, .allowOnce, .allowOnce])
+        let approver = ScriptedApprover([.allowOnce, .allowOnce, .allowOnce, .allowOnce, .allowOnce])
         let samePlan = validPlanJSON(actions: #"{"op":"tap","x":84,"y":62}"#)
-        let client = ReplayModelClient(scriptedJSON: [samePlan, samePlan, samePlan, samePlan])
+        let client = ReplayModelClient(scriptedJSON: [samePlan, samePlan, samePlan, samePlan, samePlan])
         let engine = LoopEngine(frameSource: frames, executor: executor)
 
         let outcome = await engine.run(
@@ -902,16 +1032,292 @@ struct LoopEngineTests {
         } else {
             Issue.record("应当因相同计划重复停止，实际：\(outcome.status)")
         }
-        #expect(outcome.steps == 4)
-        #expect(outcome.planCount == 4)
+        #expect(outcome.steps == 5)
+        #expect(outcome.planCount == 5)
         #expect(outcome.executedActions == 2)
         #expect(await approver.requestedCount() == 2)
-        #expect(await frames.recordedCaptureCount() == 4)
+        #expect(await frames.recordedCaptureCount() == 5)
         #expect(await executor.recordedActions().count == 2)
         #expect(await client.remainingCount() == 0)
         let requests = await client.recordedRequests()
         #expect(requests[3].userText.contains("已跳过这次执行"))
         #expect(requests[3].userText.contains("换一种不同的方法"))
+        #expect(requests[4].userText.contains("第 2/2 次提醒"))
+    }
+
+    @Test("两个计划交替重复（A→B→A→B）也会被识别为循环并停止")
+    func alternatingPlansLoopStops() async throws {
+        let frames = ScriptedFrameSource(frames: (1...10).map { testFrame(sequence: UInt64($0), imageData: Data([UInt8($0)])) })
+        let executor = RecordingExecutor()
+        let approver = ScriptedApprover(Array(repeating: .allowOnce, count: 10))
+        let planA = validPlanJSON(actions: #"{"op":"tap","x":84,"y":62}"#)
+        let planB = validPlanJSON(actions: #"{"op":"tap","x":100,"y":200}"#)
+        let client = ReplayModelClient(scriptedJSON: [planA, planB, planA, planB, planA, planB, planA, planB])
+        let engine = LoopEngine(frameSource: frames, executor: executor)
+
+        let outcome = await engine.run(
+            runID: "run-alternating-loop",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .confirm, maxSteps: 10),
+            approver: approver,
+            onEvent: { _ in }
+        )
+
+        if case .failed(let message) = outcome.status {
+            #expect(message.contains("不断重复同一计划"))
+        } else {
+            Issue.record("应当因交替循环停止，实际：\(outcome.status)")
+        }
+        // 执行 A、B、A、B 后，第 5、6 步先反馈并跳过，第 7 步仍重复才停止（而不是一路转到 maxSteps）。
+        #expect(outcome.steps == 7)
+        #expect(outcome.executedActions == 4)
+        #expect(await approver.requestedCount() == 4)
+        #expect(await executor.recordedActions().count == 4)
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 7)
+        if requests.count >= 7 {
+            #expect(requests[5].userText.contains("第 1/2 次提醒"))
+            #expect(requests[5].userText.contains("是否其实已经完成"))
+            #expect(requests[6].userText.contains("第 2/2 次提醒"))
+        }
+    }
+
+    @Test("运行中转向：模型返回的过期计划被丢弃，按最新指令重新规划")
+    func steeringDuringPlanningDiscardsStalePlan() async throws {
+        let frames = ScriptedFrameSource(frames: [
+            testFrame(sequence: 1, imageData: Data([0x01])),
+            testFrame(sequence: 2, imageData: Data([0x02])),
+        ])
+        let box = SteeringEngineBox()
+        let client = SteeringOnFirstRequestClient(
+            box: box,
+            steerInstruction: "创建一个待办，叫买牛奶",
+            steerNote: "叫买牛奶",
+            replies: [
+                CompletionReply(content: validPlanJSON(actions: #"{"op":"tap","x":500,"y":500},{"op":"done"}"#, summary: "旧指令完成")),
+                CompletionReply(content: doneJSON("已创建待办「买牛奶」")),
+            ]
+        )
+        let executor = RecordingExecutor()
+        let trace = MemoryTraceSink()
+        let engine = LoopEngine(frameSource: frames, executor: executor, trace: trace)
+        await box.set(engine)
+
+        let outcome = await engine.run(
+            runID: "run-steer-plan",
+            instruction: "创建一个待办",
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 4),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "已创建待办「买牛奶」"))
+        #expect(outcome.executedActions == 0)
+        #expect(await executor.recordedActions().isEmpty)
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 2)
+        if requests.count >= 2 {
+            #expect(requests[0].userText.contains("创建一个待办"))
+            #expect(!requests[0].userText.contains("买牛奶"))
+            #expect(requests[1].userText.contains("创建一个待办，叫买牛奶"))
+            #expect(requests[1].userText.contains("指令已更新"))
+            #expect(requests[1].userText.contains("叫买牛奶"))
+        }
+        let records = await trace.recordedRecords()
+        #expect(records.contains { $0.detail == "steer instruction_updated" })
+        #expect(records.contains { $0.detail == "steer_stale_plan_discarded" })
+    }
+
+    @Test("运行中转向：动作执行期间来了最新指令，剩余动作不再执行，下一轮按新指令继续")
+    func steeringBetweenActionsStopsRemainingActions() async throws {
+        let frames = ScriptedFrameSource(frames: [
+            testFrame(sequence: 1, imageData: Data([0x01])),
+            testFrame(sequence: 2, imageData: Data([0x02])),
+        ])
+        let box = SteeringEngineBox()
+        let executor = SteeringAfterFirstActionExecutor(box: box, steerInstruction: "创建一个待办，叫买牛奶")
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(actions: #"{"op":"tap","x":100,"y":100},{"op":"type","text":"旧内容"}"#),
+            doneJSON("已创建待办「买牛奶」"),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor)
+        await box.set(engine)
+
+        let outcome = await engine.run(
+            runID: "run-steer-action",
+            instruction: "创建一个待办",
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 4),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "已创建待办「买牛奶」"))
+        #expect(outcome.executedActions == 1)
+        #expect(await executor.recordedActions() == [.tap(x: 100, y: 100, button: .left, count: 1)])
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 2)
+        if requests.count >= 2 {
+            #expect(requests[1].userText.contains("创建一个待办，叫买牛奶"))
+            #expect(requests[1].userText.contains("指令已更新"))
+            #expect(requests[1].userText.contains("点击 (100, 100)"))
+        }
+    }
+
+    @Test("运行中转向：等待确认期间来了最新指令，不是用户拒绝，按新指令重新规划")
+    func steeringDuringApprovalReplansInsteadOfCancelling() async throws {
+        let frames = ScriptedFrameSource(frames: [
+            testFrame(sequence: 1, imageData: Data([0x01])),
+            testFrame(sequence: 2, imageData: Data([0x02])),
+        ])
+        let box = SteeringEngineBox()
+        let approver = SteeringOnApprovalApprover(
+            box: box,
+            steerInstruction: "创建一个待办，叫买牛奶",
+            decisions: [.deny]
+        )
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(actions: #"{"op":"tap","x":500,"y":500}"#),
+            doneJSON("已创建待办「买牛奶」"),
+        ])
+        let executor = RecordingExecutor()
+        let engine = LoopEngine(frameSource: frames, executor: executor)
+        await box.set(engine)
+
+        let outcome = await engine.run(
+            runID: "run-steer-approval",
+            instruction: "创建一个待办",
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .confirm, maxSteps: 4),
+            approver: approver,
+            onEvent: { _ in }
+        )
+
+        #expect(outcome.status == .completed(summary: "已创建待办「买牛奶」"))
+        #expect(outcome.executedActions == 0)
+        #expect(await approver.requestedCount() == 1)
+        #expect(await executor.recordedActions().isEmpty)
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 2)
+        if requests.count >= 2 {
+            #expect(requests[1].userText.contains("创建一个待办，叫买牛奶"))
+            #expect(requests[1].userText.contains("指令已更新"))
+        }
+    }
+
+    @Test("插入一个新签名的无效动作也无法逃逸循环检测")
+    func loopDetectionSurvivesNewSignatureInsertion() async throws {
+        let frames = ScriptedFrameSource(frames: (1...12).map { testFrame(sequence: UInt64($0), imageData: Data([UInt8($0)])) })
+        let executor = RecordingExecutor()
+        let planA = validPlanJSON(actions: #"{"op":"tap","x":84,"y":62}"#)
+        let planB = validPlanJSON(actions: #"{"op":"tap","x":100,"y":200}"#)
+        let planC = validPlanJSON(actions: #"{"op":"tap","x":300,"y":50}"#)
+        let client = ReplayModelClient(scriptedJSON: [planA, planB, planA, planB, planC, planA, planA, planA, planA])
+        let engine = LoopEngine(frameSource: frames, executor: executor)
+
+        let outcome = await engine.run(
+            runID: "run-loop-new-signature",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 12),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        if case .failed(let message) = outcome.status {
+            #expect(message.contains("不断重复同一计划"))
+        } else {
+            Issue.record("应当因循环停止，实际：\(outcome.status)")
+        }
+        // A、B、A、B、C 后，第 6、7 步先反馈并跳过，第 8 步仍重复才停止（C 不会把循环计数清零）。
+        #expect(outcome.steps == 8)
+        #expect(outcome.executedActions == 5)
+    }
+
+    @Test("运行中转向保留已识别出的循环证据：转向后重复仍会在两次提醒后停止")
+    func steeringRetainsLoopWindow() async throws {
+        let frames = ScriptedFrameSource(frames: (1...12).map { testFrame(sequence: UInt64($0), imageData: Data([UInt8($0)])) })
+        let box = SteeringEngineBox()
+        let planA = validPlanJSON(actions: #"{"op":"tap","x":84,"y":62}"#)
+        let planB = validPlanJSON(actions: #"{"op":"tap","x":100,"y":200}"#)
+        let client = SteeringAtRequestIndexClient(
+            box: box,
+            steerAtZeroBasedRequest: 4,
+            steerInstruction: "创建一个待办，叫买牛奶",
+            replies: [planA, planB, planA, planB, planA, planA, planA, planA, planA].map { CompletionReply(content: $0) }
+        )
+        let executor = RecordingExecutor()
+        let engine = LoopEngine(frameSource: frames, executor: executor)
+        await box.set(engine)
+
+        let outcome = await engine.run(
+            runID: "run-steer-loop-window",
+            instruction: "创建一个待办",
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 12),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        if case .failed(let message) = outcome.status {
+            #expect(message.contains("不断重复同一计划"))
+        } else {
+            Issue.record("转向后仍重复应在反馈两次后停止，实际：\(outcome.status)")
+        }
+        // 转向那一步的过期计划被丢弃；之后 A 已执行过两次，所以第 6、7 步给提醒，第 8 步停止。
+        #expect(outcome.steps == 8)
+        #expect(outcome.executedActions == 4)
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 8)
+        if requests.count >= 7 {
+            // 第 6 步的请求已带转向后的新指令；第 7 步的请求能看到第 6 步给出的循环提醒。
+            #expect(requests[5].userText.contains("创建一个待办，叫买牛奶"))
+            #expect(requests[6].userText.contains("第 1/2 次提醒"))
+        }
+    }
+
+    @Test("辅助功能点击后画面无变化时明确提示该入口可能不生效，避免重复点同一位置")
+    func axPressClickWithoutVisibleChangeGivesExplicitHint() async throws {
+        let frame1 = testFrame(sequence: 1, imageData: Data([0xFF, 0xD8, 0xFF, 0x71, 0xD9]))
+        let frames = SettlingFrameSource(frames: [frame1], outcome: .unchanged)
+        let executor = AXPressExecutor()
+        let client = ReplayModelClient(scriptedJSON: [
+            validPlanJSON(actions: #"{"op":"tap","x":544,"y":145}"#),
+            doneJSON("已完成"),
+            doneJSON("已完成"),
+        ])
+        let engine = LoopEngine(frameSource: frames, executor: executor)
+
+        let outcome = await engine.run(
+            runID: "run-axpress-hint",
+            instruction: instruction,
+            profile: testReplayProfile(),
+            planner: Planner(client: client),
+            options: RunOptions(mode: .auto, maxSteps: 4),
+            approver: ScriptedApprover(),
+            onEvent: { _ in }
+        )
+
+        if case .failed(let message) = outcome.status {
+            #expect(message.contains("没有任何可见变化"))
+        } else {
+            Issue.record("最后动作后画面未变化应拒绝 done 并停止，实际：\(outcome.status)")
+        }
+        #expect(outcome.executedActions == 1)
+        let requests = await client.recordedRequests()
+        #expect(requests.count == 3)
+        if requests.count >= 2 {
+            #expect(requests[1].userText.contains("由辅助功能直接触发"))
+            #expect(requests[1].userText.contains("可能不生效"))
+        }
     }
 
     @Test("画面确实变化时重置未变化计数，重复同一计划仍可继续")
@@ -1082,11 +1488,12 @@ struct LoopEngineTests {
             testFrame(sequence: 2, imageData: Data([0xFF, 0xD8, 0xFF, 0x12, 0xD9])),
             testFrame(sequence: 3, imageData: Data([0xFF, 0xD8, 0xFF, 0x13, 0xD9])),
             testFrame(sequence: 4, imageData: Data([0xFF, 0xD8, 0xFF, 0x14, 0xD9])),
+            testFrame(sequence: 5, imageData: Data([0xFF, 0xD8, 0xFF, 0x15, 0xD9])),
         ])
         let failure = ActionExecutionError.menuInvocationFailed("在「格式」菜单下找不到「制作纯文本」")
         let executor = RecoveringExecutor(failures: [failure, failure, failure])
         let menuPlan = validPlanJSON(actions: #"{"op":"menu","path":["格式","制作纯文本"]}"#, note: "转成纯文本", risk: 1)
-        let client = ReplayModelClient(scriptedJSON: [menuPlan, menuPlan, menuPlan, menuPlan])
+        let client = ReplayModelClient(scriptedJSON: [menuPlan, menuPlan, menuPlan, menuPlan, menuPlan])
         let engine = LoopEngine(frameSource: frames, executor: executor)
 
         let outcome = await engine.run(
@@ -1104,12 +1511,13 @@ struct LoopEngineTests {
         } else {
             Issue.record("应当在重复失败计划时停止，实际：\(outcome.status)")
         }
-        #expect(outcome.steps == 4)
-        #expect(outcome.planCount == 4)
-        #expect(await executor.recordedActions().count == 2, "第 3 次相同失败计划应先被反馈并跳过执行，第 4 次才停止")
+        #expect(outcome.steps == 5)
+        #expect(outcome.planCount == 5)
+        #expect(await executor.recordedActions().count == 2, "第 3、4 次相同失败计划先反馈并跳过执行，第 5 次才停止")
         let requests = await client.recordedRequests()
-        #expect(requests.count == 4)
+        #expect(requests.count == 5)
         #expect(requests[3].userText.contains("已跳过这次执行"))
+        #expect(requests[4].userText.contains("第 2/2 次提醒"))
     }
 
     @Test("目标应用无响应：立即停止并说明原因，不交给模型继续空转")

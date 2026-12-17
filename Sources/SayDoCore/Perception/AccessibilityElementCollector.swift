@@ -14,6 +14,9 @@ public struct AXElementSummary: Sendable, Equatable {
     public let role: String
     public let label: String
     public let isTextInput: Bool
+    /// 列表/侧边栏/条目里的「可编辑标题」字段（AXTextField 且位于 AXOutline 行内、已有文字）：
+    /// 单击只会选中条目，要改文字必须双击（count=2）进入编辑。它不是可等待用户直接输入的空白输入框。
+    public let isEditableItem: Bool
     public let normalizedX: Int
     public let normalizedY: Int
     /// 该控件所在的对话框/弹层标题（最近祖先），没有则为 nil；用于判断“危险对话框里的确认按钮”。
@@ -23,6 +26,7 @@ public struct AXElementSummary: Sendable, Equatable {
         role: String,
         label: String,
         isTextInput: Bool,
+        isEditableItem: Bool = false,
         normalizedX: Int,
         normalizedY: Int,
         dialogTitle: String? = nil
@@ -30,6 +34,7 @@ public struct AXElementSummary: Sendable, Equatable {
         self.role = role
         self.label = label
         self.isTextInput = isTextInput
+        self.isEditableItem = isEditableItem
         self.normalizedX = normalizedX
         self.normalizedY = normalizedY
         self.dialogTitle = dialogTitle
@@ -70,6 +75,7 @@ public enum AccessibilityElementCollector {
     /// 读取 AX 树的时间预算（秒）。超时就用已读到的部分，保证不拖慢每一步。
     private static let traversalTimeBudget: CFAbsoluteTime = 0.5
     private static let maxTextInputs = 6
+    private static let maxEditableItems = 14
     private static let maxWebClickables = 16
     private static let maxRepeatedLabelCount = 2
     private static let maxLabelCharacters = 24
@@ -100,8 +106,8 @@ public enum AccessibilityElementCollector {
         let deadline = CFAbsoluteTimeGetCurrent() + traversalTimeBudget
         var visited = 0
         var collected: [Candidate] = []
-        var stack: [(element: AXUIElement, depth: Int, inWebContent: Bool, dialogTitle: String?)] = [
-            (window, 0, false, nil),
+        var stack: [(element: AXUIElement, depth: Int, inWebContent: Bool, dialogTitle: String?, inOutline: Bool)] = [
+            (window, 0, false, nil, false),
         ]
 
         while let entry = stack.popLast() {
@@ -112,7 +118,13 @@ public enum AccessibilityElementCollector {
             guard let role = attribute(entry.element, kAXRoleAttribute) as? String else { continue }
             let dialogTitle = dialogContext(for: entry.element, role: role, inherited: entry.dialogTitle)
             if textInputRoles.contains(role) || clickableRoles.contains(role),
-               let summary = summarize(element: entry.element, role: role, geometry: geometry, dialogTitle: dialogTitle) {
+               let summary = summarize(
+                   element: entry.element,
+                   role: role,
+                   geometry: geometry,
+                   dialogTitle: dialogTitle,
+                   inOutline: entry.inOutline
+               ) {
                 collected.append(Candidate(summary: summary, inWebContent: entry.inWebContent))
             }
 
@@ -121,8 +133,10 @@ public enum AccessibilityElementCollector {
                 // 网页内容区（浏览器页面）里的控件优先于标签页/工具栏等窗口 chrome；
                 // 页面里的搜索框、链接、按钮才是任务目标。
                 let childInWeb = entry.inWebContent || role == "AXWebArea"
+                // 列表/侧边栏/条目列表里的 AXTextField 是条目标题（可双击改名），不是空白输入框。
+                let childInOutline = entry.inOutline || role == "AXOutline" || role == "AXRow" || role == "AXCell"
                 for kid in kids.reversed() {
-                    stack.append((kid, entry.depth + 1, childInWeb, dialogTitle))
+                    stack.append((kid, entry.depth + 1, childInWeb, dialogTitle, childInOutline))
                 }
             }
         }
@@ -135,10 +149,11 @@ public enum AccessibilityElementCollector {
         element: AXUIElement,
         role: String,
         geometry: DisplayGeometry,
-        dialogTitle: String? = nil
+        dialogTitle: String? = nil,
+        inOutline: Bool = false
     ) -> AXElementSummary? {
-        let isTextInput = textInputRoles.contains(role)
-        if isTextInput, (attribute(element, kAXSubroleAttribute) as? String) == secureSubrole {
+        let hasInputRole = textInputRoles.contains(role)
+        if hasInputRole, (attribute(element, kAXSubroleAttribute) as? String) == secureSubrole {
             return nil
         }
         guard let center = centerPoint(of: element) else { return nil }
@@ -151,16 +166,34 @@ public enum AccessibilityElementCollector {
         let title = stringAttribute(element, kAXTitleAttribute)
         let description = stringAttribute(element, kAXDescriptionAttribute)
         let placeholder = stringAttribute(element, "AXPlaceholderValue")
-        let value = isTextInput ? "" : stringAttribute(element, kAXValueAttribute)
+        let valueAttribute = attribute(element, kAXValueAttribute)
+        let valueText = stringAttribute(element, kAXValueAttribute)
+        let subrole = attribute(element, kAXSubroleAttribute) as? String
+        // 列表/侧边栏/条目里的 AXTextField 且已有文字：它是条目标题（如侧边栏列表名「年度计划」、
+        // 提醒事项标题「新建待办」），单击只会选中、双击才进入编辑改名；把它标成「输入控件」会让模型
+        // 以为是可以直接填写的空白输入框，一直去点它、对它 type（而焦点在 AXOutline 上必然失败）。
+        let isEditableItem = role == "AXTextField"
+            && inOutline
+            && !valueText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // 有些应用把标题/分组头暴露成没有 AXValue 的 AXTextArea（如提醒事项的列表标题「“今天”」），
+        // 它不是可编辑输入框，标成输入控件只会诱导模型去点它再 type。
+        let isHeaderTextArea = role == "AXTextArea" && !(valueAttribute is String)
+        let isTextInput = hasInputRole && !isEditableItem && !isHeaderTextArea
+        let value = hasInputRole ? "" : valueText
         let rawLabel: String
-        if isTextInput {
-            rawLabel = firstNonEmpty([title, description, placeholder, value]) ?? ""
+        if isEditableItem {
+            rawLabel = firstNonEmpty([valueText, title, description]) ?? ""
+        } else if isTextInput {
+            rawLabel = firstNonEmpty([title, description, placeholder, valueText]) ?? ""
         } else {
             rawLabel = firstNonEmpty([title, description, value]) ?? ""
         }
         var label = sanitizedLabel(rawLabel)
-        if isTextInput, label.isEmpty {
-            label = role == "AXSearchField" ? "搜索框" : "输入框"
+        if label.isEmpty, isTextInput {
+            // 真正空白的文本输入框（拿到焦点才能输入）：给一个中性标签，便于模型用 tap_element 点它；
+            // 侧边栏/条目行已经走 isEditableItem 分支，不会再被误标。
+            let isSearch = role == "AXSearchField" || subrole == "AXSearchField" || hasSearchButtonChild(element)
+            label = isSearch ? "搜索框" : "输入框"
         }
         // 无文字的装饰性容器/按钮对模型没有定位价值，跳过。
         if label.isEmpty { return nil }
@@ -169,10 +202,24 @@ public enum AccessibilityElementCollector {
             role: role,
             label: label,
             isTextInput: isTextInput,
+            isEditableItem: isEditableItem,
             normalizedX: Int(normalized.x.rounded()),
             normalizedY: Int(normalized.y.rounded()),
             dialogTitle: dialogTitle
         )
+    }
+
+    /// 工具栏搜索框在 macOS 上常是普通 AXTextField + 一个描述为「搜索」的子按钮：据此识别为搜索框。
+    private static func hasSearchButtonChild(_ element: AXUIElement) -> Bool {
+        guard let kids = attribute(element, kAXChildrenAttribute) as? [AXUIElement], !kids.isEmpty else {
+            return false
+        }
+        for kid in kids {
+            guard let kidRole = attribute(kid, kAXRoleAttribute) as? String, kidRole == "AXButton" else { continue }
+            let desc = firstNonEmpty([stringAttribute(kid, kAXDescriptionAttribute), stringAttribute(kid, kAXTitleAttribute)]) ?? ""
+            if desc.contains("搜索") || desc.lowercased().contains("search") { return true }
+        }
+        return false
     }
 
     /// 记录最近的对话框/弹层标题：弹层打开时更新上下文，普通控件继承祖先上下文。
@@ -227,11 +274,14 @@ public enum AccessibilityElementCollector {
 
     /// 挑选最终交给模型的元素清单：
     /// 1. 文本输入框（搜索框/文本框是点击最容易估偏、也最常需要的目标）；
-    /// 2. 网页内容区内的可点击控件（避免被浏览器标签页、工具栏挤满）；
-    /// 3. 其余窗口控件，同一文字最多保留 2 个（例如一堆重复的“关闭标签页”）。
+    /// 2. 列表/条目名称字段（如侧边栏列表名、提醒事项/文件条目标题）：双击可编辑改名，
+    ///    已有条目往往才是“修改/重命名”类任务的目标，不能被挤掉；
+    /// 3. 网页内容区内的可点击控件（避免被浏览器标签页、工具栏挤满）；
+    /// 4. 其余窗口控件，同一文字最多保留 2 个（例如一堆重复的“关闭标签页”）。
     /// 各组内按从上到下、从左到右排序，并按总预算截断。
     static func selectCandidates(from candidates: [Candidate], maxElements: Int) -> [AXElementSummary] {
         var inputs: [AXElementSummary] = []
+        var editableItems: [AXElementSummary] = []
         var webClickables: [AXElementSummary] = []
         var others: [AXElementSummary] = []
         for candidate in candidates {
@@ -239,6 +289,10 @@ public enum AccessibilityElementCollector {
             if item.isTextInput {
                 if inputs.count < maxTextInputs, !containsSame(inputs, item) {
                     inputs.append(item)
+                }
+            } else if item.isEditableItem {
+                if editableItems.count < maxEditableItems, !containsSame(editableItems, item) {
+                    editableItems.append(item)
                 }
             } else if candidate.inWebContent {
                 if !containsSame(webClickables, item) {
@@ -249,11 +303,15 @@ public enum AccessibilityElementCollector {
             }
         }
         inputs.sort { ($0.normalizedY, $0.normalizedX) < ($1.normalizedY, $1.normalizedX) }
+        editableItems.sort { ($0.normalizedY, $0.normalizedX) < ($1.normalizedY, $1.normalizedX) }
         webClickables.sort { ($0.normalizedY, $0.normalizedX) < ($1.normalizedY, $1.normalizedX) }
         others.sort { ($0.normalizedY, $0.normalizedX) < ($1.normalizedY, $1.normalizedX) }
 
         // 网页内容区最多取 maxWebClickables 个，剩余名额留给工具栏/其他控件。
         var result = inputs
+        for item in editableItems where result.count < maxElements {
+            result.append(item)
+        }
         for item in webClickables.prefix(maxWebClickables) where result.count < maxElements {
             result.append(item)
         }

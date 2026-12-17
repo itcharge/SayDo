@@ -208,7 +208,7 @@ public struct VoiceInteractionState: Sendable {
             let suffix = Self.rawSuffix(afterCanonicalCount: consumedCount, in: normalized) ?? ""
             let clauses: [String]
             if tuning.streamingEnabled {
-                clauses = Self.splitClauses(suffix, tuning: tuning)
+                clauses = Self.coalesceShortTail(Self.splitClauses(suffix, tuning: tuning), tuning: tuning)
             } else {
                 let whole = Self.cleanSegment(suffix)
                 clauses = whole.isEmpty ? [] : [whole]
@@ -263,7 +263,7 @@ public struct VoiceInteractionState: Sendable {
             // 关闭边说边做时保持“整段提交”语义，把整句作为一个任务。
             let clauses: [String]
             if tuning.streamingEnabled {
-                clauses = Self.splitClauses(suffix, tuning: tuning)
+                clauses = Self.coalesceShortTail(Self.splitClauses(suffix, tuning: tuning), tuning: tuning)
             } else {
                 let whole = Self.cleanSegment(suffix)
                 clauses = whole.isEmpty ? [] : [whole]
@@ -412,6 +412,10 @@ public struct VoiceInteractionState: Sendable {
     private mutating func evaluateSilenceBoundary(nowMs: Int) -> [VoiceCaptureEffect] {
         guard currentPhase == .listening, tuning.streamingEnabled, !prefixConflict else { return [] }
         guard boundary.quiet(at: nowMs, atLeast: tuning.silenceBoundaryMs) else { return [] }
+        // 还没有任何识别文本时（例如环境噪声触发了假起点）不请求收句，等真正收到文字再判定；
+        // 同时要求文本已经稳定，避免迟到的 partial 刚出现就撞上旧静音计时，把正在说的话提前收句。
+        guard !rawTranscript.isEmpty else { return [] }
+        guard nowMs - lastTranscriptChangeAtMs >= tuning.textStableMs else { return [] }
         if tuning.phraseFinalizationEnabled {
             guard !awaitingPhraseFinal else { return [] }
             awaitingPhraseFinal = true
@@ -629,6 +633,46 @@ public struct VoiceInteractionState: Sendable {
             }
         }
         return clauses
+    }
+
+    /// 末尾分句过短（不足最短分句字数）时并入上一句：避免「再创建一个新的待办，明天提」被拆成
+    /// 「再创建一个新的待办」+「明天提」两条不完整指令。标点只用于自然衔接，规范文本会忽略它。
+    /// 另外把从句/补充说明（「创建一个待办，叫买牛奶」「……，内容是周报」）并回前一段：
+    /// 逗号是识别引擎加的书面标点，不代表用户换了任务；拆开执行会变成「创建一个待办」缺宾语、
+    /// 「叫买牛奶」孤立无上下文，两边都做不成。
+    static func coalesceShortTail(_ clauses: [String], tuning: VoiceTuning) -> [String] {
+        guard clauses.count > 1 else { return clauses }
+        var result = clauses
+        while result.count > 1,
+              let last = result.last,
+              Self.canonicalText(last).count < tuning.minSegmentChars {
+            result.removeLast()
+            let previous = result.removeLast()
+            result.append("\(previous)，\(last)")
+        }
+        return Self.coalesceComplementClauses(result)
+    }
+
+    /// 补语/说明从句的起始词：以这些词开头的后一分句不是独立的新任务，而是前一分句的补充信息。
+    static let complementLeadPhrases: [String] = [
+        "叫做", "名叫", "名为", "名字叫", "名字是", "名称是", "标题是", "标题叫",
+        "内容是", "内容为", "备注是", "备注写", "说明是", "也就是", "即是", "叫",
+    ]
+
+    static func coalesceComplementClauses(_ clauses: [String]) -> [String] {
+        guard clauses.count > 1 else { return clauses }
+        var result: [String] = []
+        for clause in clauses {
+            let clean = cleanSegment(clause)
+            if let previous = result.last,
+               complementLeadPhrases.contains(where: { clean.hasPrefix($0) }) {
+                result.removeLast()
+                result.append("\(previous)，\(clause)")
+            } else {
+                result.append(clause)
+            }
+        }
+        return result
     }
 
     private static func strippingLeadingBoundaries(_ raw: String) -> String {

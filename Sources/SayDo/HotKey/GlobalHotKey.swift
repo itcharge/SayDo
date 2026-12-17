@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Foundation
+import SayDoCore
 
 /// 全局热键（⌃⌥Space）：Carbon 负责在任意应用下接收点击（并拦截该组合键），
 /// NSEvent 全局/本地监听只补语音聆听时的 Esc 取消。不跟踪长按/松开。
@@ -101,7 +102,7 @@ final class GlobalHotKey {
         // 注意：NSEvent 监听回调由 AppKit 直接调用，不能继承 @MainActor 隔离，
         // 否则 Swift 运行时会在回调入口做执行器检查（本机环境会直接崩溃）。
         let globalHandler: @Sendable (NSEvent) -> Void = { [weak self] event in
-            guard event.keyCode == UInt16(kVK_Escape) else { return }
+            guard Self.isUserEscape(event) else { return }
             Task { @MainActor [weak self] in
                 self?.onEscape?()
             }
@@ -109,7 +110,7 @@ final class GlobalHotKey {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: globalHandler)
 
         let localHandler: @Sendable (NSEvent) -> NSEvent? = { [weak self] event in
-            if event.keyCode == UInt16(kVK_Escape) {
+            if Self.isUserEscape(event) {
                 Task { @MainActor [weak self] in
                     self?.onEscape?()
                 }
@@ -117,6 +118,14 @@ final class GlobalHotKey {
             return event
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask, handler: localHandler)
+    }
+
+    /// 只响应真人按下的 Esc：执行器合成的 Esc（如计划里的「按 Esc」用于关闭弹窗）带有
+    /// `syntheticEventMarker`，若也被当成取消，会把 SayDo 自己的任务中途取消掉。
+    nonisolated private static func isUserEscape(_ event: NSEvent) -> Bool {
+        guard event.keyCode == UInt16(kVK_Escape) else { return false }
+        let marker = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
+        return marker != CGEventExecutor.syntheticEventMarker
     }
 }
 

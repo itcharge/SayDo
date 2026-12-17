@@ -8,11 +8,23 @@ public struct AXClickOutcome: Sendable, Equatable {
     /// 目标应用对辅助功能请求返回 cannotComplete（-25204），通常表示应用主线程卡住/无响应，
     /// 此时不能再退化为物理鼠标点击，否则可能把点击落到卡死的对话框或错误控件上。
     public let unresponsive: Bool
+    /// 命中的控件处于禁用状态：点击不会产生任何效果，既不应当作成功，也不应回退到物理指针点击。
+    public let disabled: Bool
+    /// 命中目标的描述（如 `[AXButton]「添加提醒事项」`），用于日志与“点击未生效”反馈。
+    public let targetDescription: String?
 
-    public init(handled: Bool, detail: String, unresponsive: Bool = false) {
+    public init(
+        handled: Bool,
+        detail: String,
+        unresponsive: Bool = false,
+        disabled: Bool = false,
+        targetDescription: String? = nil
+    ) {
         self.handled = handled
         self.detail = detail
         self.unresponsive = unresponsive
+        self.disabled = disabled
+        self.targetDescription = targetDescription
     }
 }
 
@@ -77,42 +89,49 @@ public enum AccessibilityClicker {
         let role = stringAttribute(element, kAXRoleAttribute) ?? "?"
         let actions = actionNames(of: element)
         let actionsText = actions.isEmpty ? "none" : actions.joined(separator: ",")
+        let target = describe(role: role, label: elementLabel(element))
 
         if button == .right {
             if actions.contains(kAXShowMenuAction as String) {
                 let error = AXUIElementPerformAction(element, kAXShowMenuAction as CFString)
                 return AXClickOutcome(
                     handled: error == .success,
-                    detail: "role=\(role) action=AXShowMenu err=\(error.rawValue)"
+                    detail: "role=\(role) action=AXShowMenu err=\(error.rawValue)",
+                    targetDescription: target
                 )
             }
-            return AXClickOutcome(handled: false, detail: "role=\(role) actions=[\(actionsText)]")
+            return AXClickOutcome(handled: false, detail: "role=\(role) actions=[\(actionsText)]", targetDescription: target)
         }
 
         guard count == 1 else {
-            return AXClickOutcome(handled: false, detail: "role=\(role) count=\(count)")
+            return AXClickOutcome(handled: false, detail: "role=\(role) count=\(count)", targetDescription: target)
         }
 
         if let enabled = boolAttribute(element, kAXEnabledAttribute), !enabled {
-            // 禁用控件点击不会产生任何效果，视为已处理，避免无谓地借用系统指针。
-            return AXClickOutcome(handled: true, detail: "role=\(role) disabled")
+            // 禁用控件点击不会产生任何效果：不应当作已处理（也不借用系统指针），交给上层反馈“未生效”。
+            return AXClickOutcome(
+                handled: false,
+                detail: "role=\(role) disabled",
+                disabled: true,
+                targetDescription: target
+            )
         }
 
         if actions.contains(kAXPressAction as String), !containerRoles.contains(role) {
             let error = AXUIElementPerformAction(element, kAXPressAction as CFString)
             if error == .success {
-                return AXClickOutcome(handled: true, detail: "role=\(role) action=AXPress")
+                return AXClickOutcome(handled: true, detail: "role=\(role) action=AXPress", targetDescription: target)
             }
         }
 
         if textInputRoles.contains(role), focus(element) {
-            return AXClickOutcome(handled: true, detail: "role=\(role) action=AXFocus")
+            return AXClickOutcome(handled: true, detail: "role=\(role) action=AXFocus", targetDescription: target)
         }
 
         if actions.contains(kAXPickAction as String) {
             let error = AXUIElementPerformAction(element, kAXPickAction as CFString)
             if error == .success {
-                return AXClickOutcome(handled: true, detail: "role=\(role) action=AXPick")
+                return AXClickOutcome(handled: true, detail: "role=\(role) action=AXPick", targetDescription: target)
             }
         }
 
@@ -122,24 +141,60 @@ public enum AccessibilityClicker {
             guard let parent = elementAttribute(current, kAXParentAttribute) else { break }
             let parentRole = stringAttribute(parent, kAXRoleAttribute) ?? "?"
             let parentActions = actionNames(of: parent)
+            let parentTarget = describe(role: parentRole, label: elementLabel(parent))
             if pressableAncestorRoles.contains(parentRole) {
                 if let enabled = boolAttribute(parent, kAXEnabledAttribute), !enabled {
-                    return AXClickOutcome(handled: true, detail: "role=\(parentRole) ancestor=\(depth) disabled")
+                    return AXClickOutcome(
+                        handled: false,
+                        detail: "role=\(parentRole) ancestor=\(depth) disabled",
+                        disabled: true,
+                        targetDescription: parentTarget
+                    )
                 }
                 if parentActions.contains(kAXPressAction as String) {
                     let error = AXUIElementPerformAction(parent, kAXPressAction as CFString)
                     if error == .success {
-                        return AXClickOutcome(handled: true, detail: "role=\(parentRole) action=AXPress ancestor=\(depth)")
+                        return AXClickOutcome(
+                            handled: true,
+                            detail: "role=\(parentRole) action=AXPress ancestor=\(depth)",
+                            targetDescription: parentTarget
+                        )
                     }
                 }
             }
             if textInputRoles.contains(parentRole), focus(parent) {
-                return AXClickOutcome(handled: true, detail: "role=\(parentRole) action=AXFocus ancestor=\(depth)")
+                return AXClickOutcome(
+                    handled: true,
+                    detail: "role=\(parentRole) action=AXFocus ancestor=\(depth)",
+                    targetDescription: parentTarget
+                )
             }
             current = parent
         }
 
-        return AXClickOutcome(handled: false, detail: "role=\(role) actions=[\(actionsText)]")
+        return AXClickOutcome(handled: false, detail: "role=\(role) actions=[\(actionsText)]", targetDescription: target)
+    }
+
+    /// 目标控件的中文短描述：`[AXButton]「添加提醒事项」`，用于日志与“点击未生效”反馈。
+    private static func describe(role: String, label: String?) -> String {
+        guard let label, !label.isEmpty else { return "[\(role)]" }
+        let trimmed = label.count > 24 ? String(label.prefix(24)) + "…" : label
+        return "[\(role)]「\(trimmed)」"
+    }
+
+    /// 控件可读标签：优先标题/描述，其次文本值/占位文字。
+    private static func elementLabel(_ element: AXUIElement) -> String? {
+        for attribute in [
+            kAXTitleAttribute,
+            kAXDescriptionAttribute,
+            kAXValueAttribute as String,
+            "AXPlaceholderValue",
+        ] {
+            guard let raw = stringAttribute(element, attribute) else { continue }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
     }
 
     // MARK: - AX helpers

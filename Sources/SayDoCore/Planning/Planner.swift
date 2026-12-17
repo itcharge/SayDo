@@ -78,7 +78,9 @@ public struct Planner: Sendable {
             ),
             requiresJSONObject: true,
             maxOutputTokens: profile.limits.maxOutputTokens,
-            temperature: 0
+            temperature: 0,
+            responseJSONSchema: PlanJSONSchema.jsonString(maxActions: maxActions),
+            responseSchemaName: PlanJSONSchema.schemaName
         )
 
         let started = uptime()

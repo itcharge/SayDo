@@ -7,10 +7,12 @@ public enum VoiceSegmentStatus: String, Sendable, Equatable {
     case completed
     case failed
     case cancelled
+    /// 运行中到达的最新分句：已并入当前正在执行的任务指令一起执行，不再单独排队。
+    case merged
 
     public var isTerminal: Bool {
         switch self {
-        case .completed, .failed, .cancelled: return true
+        case .completed, .failed, .cancelled, .merged: return true
         case .queued, .running, .awaitingApproval: return false
         }
     }
@@ -60,6 +62,74 @@ public struct VoiceSessionQueue: Sendable, Equatable {
         return segments.prefix(index + 1).map(\.text).joined(separator: "，")
     }
 
+    /// 口头语/口水词（「嗯」「啊」「哦」…）：单独成段或夹在句首句尾时对任务没有意义，
+    /// 若把它当成新指令，会让正在执行的任务被无意义地“转向”重规划。
+    private static let fillerCharacters: Set<Character> = [
+        "嗯", "唔", "啊", "哦", "噢", "喔", "呃", "额", "诶", "哎", "唉", "呀", "哈", "嘿", "喂",
+    ]
+
+    /// 去掉句首/句尾的口头语和标点；整句都是口头语时返回空串。
+    /// 例：「嗯，新建待办重命名为买牛奶。」→「新建待办重命名为买牛奶」；「嗯」→ 空。
+    public static func stripFillers(_ text: String) -> String {
+        let punctuation = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        func isNoise(_ character: Character) -> Bool {
+            if fillerCharacters.contains(character) { return true }
+            return character.unicodeScalars.allSatisfy { punctuation.contains($0) }
+        }
+        let characters = Array(text)
+        var start = 0
+        var end = characters.count
+        while start < end, isNoise(characters[start]) { start += 1 }
+        while end > start, isNoise(characters[end - 1]) { end -= 1 }
+        return String(characters[start..<end])
+    }
+
+    /// 运行中用户说的「追问/元话语」（「你还在做吗」「你在干什么」「好了吗」…）：是对助理状态的询问，
+    /// 不是任务内容，不应并入正在执行的任务指令，也不应把任务目标改掉。
+    public static func isFollowUpQuestion(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let patterns = [
+            "你在干什么", "你在做什么", "你在干嘛", "你在做啥", "在干什么", "在做什么", "在干嘛",
+            "你还在", "还在做这个", "还在做吗", "还在弄", "还在忙",
+            "好了吗", "好了没", "好了没有", "完成了吗", "完成没", "做完了吗", "做完了没", "弄完了吗",
+            "怎么样了", "进展如何", "进度如何",
+        ]
+        return patterns.contains { trimmed.contains($0) }
+    }
+
+    /// 从最近一个已完成分句之后到 `id`（含）的指令文本：把尚未成功完成的片段拼成完整指令。
+    ///
+    /// 同一句话被切碎成「创建一个待办」「叫买牛奶」时，中间一段若被最新语音取代（或并入当前任务），
+    /// 最新一段的指令应是「创建一个待办，叫买牛奶」，而不是孤立的「叫买牛奶」。
+    /// 已并入前一个任务（`.merged`）的片段归属它前面的任务：前面任务已完成时，它的内容也已执行过，不再重复拼接。
+    /// 追问/元话语（「你在干什么」）会被跳过，不混进任务指令。
+    public func pendingInstruction(upTo id: UUID) -> String {
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return "" }
+        var start = 0
+        if index > 0 {
+            var i = index - 1
+            while i >= 0 {
+                let status = segments[i].status
+                if status == .merged {
+                    i -= 1
+                    continue
+                }
+                if status == .completed {
+                    var boundary = i + 1
+                    while boundary < index, segments[boundary].status == .merged { boundary += 1 }
+                    start = boundary
+                    break
+                }
+                i -= 1
+            }
+        }
+        let pieces = segments[start...index].map(\.text)
+        let taskPieces = pieces.filter { !Self.isFollowUpQuestion($0) }
+        guard !taskPieces.isEmpty else { return pieces.joined(separator: "，") }
+        return taskPieces.joined(separator: "，")
+    }
+
     /// 截至指定分句之前的前序分句执行情况（含每段结果），供下一段的规划作为“已完成的前序结果”。
     public func priorContext(upTo id: UUID) -> String {
         guard let index = segments.firstIndex(where: { $0.id == id }) else { return "" }
@@ -72,6 +142,8 @@ public struct VoiceSessionQueue: Sendable, Equatable {
             switch item.status {
             case .completed:
                 outcome = trimmedDetail.isEmpty ? "已完成" : "已完成（结果：\(trimmedDetail)）"
+            case .merged:
+                outcome = "已并入当前任务一起执行"
             case .failed:
                 outcome = trimmedDetail.isEmpty ? "未完成" : "未完成（\(trimmedDetail)）"
             case .cancelled:
@@ -112,7 +184,7 @@ public struct VoiceSessionQueue: Sendable, Equatable {
     }
 
     public var allCompleted: Bool {
-        !segments.isEmpty && segments.allSatisfy { $0.status == .completed }
+        !segments.isEmpty && segments.allSatisfy { $0.status == .completed || $0.status == .merged }
     }
 
     public mutating func markRunning(_ id: UUID) {
@@ -138,6 +210,14 @@ public struct VoiceSessionQueue: Sendable, Equatable {
         guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
         segments[index].status = .failed
         segments[index].detail = detail
+        if activeID == id { activeID = nil }
+    }
+
+    /// 新分句并入当前正在执行的任务（运行中转向）：它随当前任务一起执行，不再单独排队。
+    public mutating func markMerged(_ id: UUID, detail: String? = nil) {
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
+        segments[index].status = .merged
+        segments[index].detail = detail ?? "已并入当前任务指令"
         if activeID == id { activeID = nil }
     }
 

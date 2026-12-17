@@ -78,18 +78,31 @@ actor RecordingExecutor: ActionExecuting {
     private(set) var dryRunFlags: [Bool] = []
     private let failAtZeroBasedIndex: Int?
     private let failure: TestFailure
+    private let noEffectAtZeroBasedIndex: Int?
+    private let noEffectReason: String
 
-    init(failAtZeroBasedIndex: Int? = nil, failure: TestFailure = .boom) {
+    init(
+        failAtZeroBasedIndex: Int? = nil,
+        failure: TestFailure = .boom,
+        noEffectAtZeroBasedIndex: Int? = nil,
+        noEffectReason: String = "目标控件处于禁用状态"
+    ) {
         self.failAtZeroBasedIndex = failAtZeroBasedIndex
         self.failure = failure
+        self.noEffectAtZeroBasedIndex = noEffectAtZeroBasedIndex
+        self.noEffectReason = noEffectReason
     }
 
-    func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws {
+    func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws -> ActionOutcome {
         actions.append(action)
         dryRunFlags.append(dryRun)
         if let failAtZeroBasedIndex, actions.count - 1 == failAtZeroBasedIndex {
             throw failure
         }
+        if let noEffectAtZeroBasedIndex, actions.count - 1 == noEffectAtZeroBasedIndex {
+            return ActionOutcome(noEffectReason: noEffectReason, targetDescription: "[AXButton]「测试按钮」")
+        }
+        return ActionOutcome()
     }
 
     func recordedActions() -> [PlannedAction] { actions }
@@ -104,11 +117,12 @@ actor RecoveringExecutor: ActionExecuting {
         self.pendingFailures = failures
     }
 
-    func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws {
+    func execute(_ action: PlannedAction, using frame: FrameSnapshot, dryRun: Bool) async throws -> ActionOutcome {
         actions.append(action)
         if !pendingFailures.isEmpty {
             throw pendingFailures.removeFirst()
         }
+        return ActionOutcome()
     }
 
     func recordedActions() -> [PlannedAction] { actions }

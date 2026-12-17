@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import SayDoCore
@@ -942,14 +943,24 @@ final class AppModel: ObservableObject {
     }
 
     func voiceDidReceiveSegment(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        // 口头语（「嗯」「啊」「哦」…）不构成指令：既不排队也不触发运行中转向，避免把正在执行的任务
+        // 因为一句口水词重新规划（「…重命名为买牛奶，嗯」曾把「嗯」拼进指令并重置防空转计数）。
+        let trimmed = VoiceSessionQueue.stripFillers(raw)
+        guard !trimmed.isEmpty else {
+            DiagnosticLog.info(
+                "voice",
+                "忽略口头语片段 chars=\(raw.count) text=\"\(Self.logSafe(raw, limit: 20))\""
+            )
+            return
+        }
         if !voiceSessionActive {
             resetVoiceSessionState()
             voiceSessionActive = true
         }
         interruptedRunInfo = nil
-        voiceQueue.enqueue(trimmed)
+        let segmentID = voiceQueue.enqueue(trimmed)
         syncVoiceSegments()
         DiagnosticLog.info(
             "voice",
@@ -963,6 +974,55 @@ final class AppModel: ObservableObject {
             }
             syncVoiceSegments()
             maybeFinishVoiceSessionIfIdle()
+            return
+        }
+        // 最新指令优先（运行中转向 / barge-in）：正在执行某个分句时又来了新分句（如「创建一个待办」
+        // 之后补充「叫买牛奶」），不取消当前任务，而是把合并后的最新指令交给正在执行的同一轮任务：
+        // 引擎在下一个安全点（动作之间 / 模型返回后 / 等待确认被唤醒后）替换指令并按当前屏幕重新规划，
+        // 已经完成的操作保留、不回滚。新分句标记为「已并入当前指令」，不会再单独排队执行。
+        if isRunning, let runningSegmentID = currentVoiceSegmentID, runningSegmentID != segmentID, !voiceStopQueueAfterCurrent {
+            if VoiceSessionQueue.isFollowUpQuestion(trimmed) {
+                // 「你在干什么」「好了吗」这类追问不是任务内容：不改变当前任务指令、不触发转向，
+                // 也不清空防空转计数；当前任务按原指令继续执行。
+                voiceQueue.markCompleted(segmentID, detail: "提问，未并入任务指令")
+                syncVoiceSegments()
+                DiagnosticLog.info(
+                    "voice",
+                    "最新语音是追问/元话语，忽略不转向 run=\(currentRunID?.prefix(8) ?? "-") text=\"\(Self.logSafe(trimmed, limit: 40))\""
+                )
+                return
+            }
+            let mergedText = Self.isCorrectionUtterance(trimmed)
+                ? trimmed
+                : voiceQueue.pendingInstruction(upTo: segmentID)
+            let instruction = mergedText.isEmpty ? trimmed : mergedText
+            voiceQueue.markMerged(segmentID, detail: "已并入当前任务指令")
+            syncVoiceSegments()
+            DiagnosticLog.info(
+                "voice",
+                "最新语音到达，转向当前执行中的任务（不取消）run=\(currentRunID?.prefix(8) ?? "-") segment=\(runningSegmentID.uuidString.prefix(8)) instructionChars=\(instruction.count) text=\"\(Self.logSafe(instruction, limit: 80))\""
+            )
+            if let engine = activeEngine {
+                if let continuation = approvalContinuation {
+                    // 正在等待危险操作确认：先让引擎收到转向，再以拒绝唤醒它；引擎会看到新指令并按新指令重新规划。
+                    approvalContinuation = nil
+                    deferredApprovalRequest = nil
+                    voiceQueue.markRunning(runningSegmentID)
+                    syncVoiceSegments()
+                    hudPhase = voiceCaptureActive ? .voice : .running
+                    currentPlan = nil
+                    Task {
+                        await engine.redirectCurrentRun(instruction: instruction, note: trimmed)
+                        continuation.resume(returning: .deny)
+                    }
+                } else {
+                    Task { await engine.redirectCurrentRun(instruction: instruction, note: trimmed) }
+                }
+            } else if let continuation = approvalContinuation {
+                approvalContinuation = nil
+                deferredApprovalRequest = nil
+                continuation.resume(returning: .deny)
+            }
             return
         }
         startNextVoiceSegmentIfIdle()
@@ -1037,6 +1097,19 @@ final class AppModel: ObservableObject {
         runTask = nil
         isRunning = false
         pointerOverlay?.hidePointer()
+
+        // 聆听中分句已经全部执行成功、用户只是点按钮结束聆听：这是正常收尾，不是“停止/取消”。
+        // 之前这种情况会显示「已停止 / 已被你取消」，把已完成的任务说成被取消（日志里 session finished succeeded=false）。
+        if hadSegments, !isRunning,
+           !voiceQueue.hasUnfinished,
+           voiceQueue.segments.allSatisfy({ $0.status == .completed || $0.status == .merged }) {
+            DiagnosticLog.info(
+                "voice",
+                "capture ended after all segments completed segments=\(voiceQueue.segments.count)"
+            )
+            finishVoiceSession()
+            return
+        }
 
         if hadSegments {
             voiceQueue.cancelAllUnfinished(detail: "已取消")
@@ -1176,6 +1249,13 @@ final class AppModel: ObservableObject {
         hudPhase = .finished
     }
 
+    /// 最新一句是不是改口/纠正（「算了」「不要」「改成」等）：这类句子要整体取代前文，不再拼接旧片段。
+    private static func isCorrectionUtterance(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = ["算了", "不要", "不用", "别", "停止", "停下", "取消", "不对", "错了", "改成", "改为", "换个"]
+        return prefixes.contains { trimmed.hasPrefix($0) }
+    }
+
     private func startNextVoiceSegmentIfIdle() {
         guard voiceSessionActive, !isRunning, approvalContinuation == nil, !voiceStopQueueAfterCurrent else {
             maybeFinishVoiceSessionIfIdle()
@@ -1224,7 +1304,15 @@ final class AppModel: ObservableObject {
             contextLines.append("前序分句执行情况（结果已生效在当前屏幕；标为已完成的部分不要重做）：\n\(priorSegments)")
         }
         let priorContext = contextLines.joined(separator: "\n")
-        let instruction = segment.text
+        // 指令取“自上一个已完成分句之后到本段为止”的完整片段：被切开或被打断的半句
+        // （「创建一个待办」）要跟后续补充（「叫买牛奶」）一起交给模型，而不是各说各的。
+        // 若最新一句本身是改口/纠正（「算了，不要创建了」「改成打开设置」），只按最新一句执行。
+        let instruction: String
+        if Self.isCorrectionUtterance(segment.text) {
+            instruction = segment.text
+        } else {
+            instruction = voiceQueue.pendingInstruction(upTo: segment.id)
+        }
         voiceQueue.markRunning(segment.id)
         syncVoiceSegments()
 
@@ -1291,7 +1379,8 @@ final class AppModel: ObservableObject {
         notice: String?,
         succeededOverride: Bool?
     ) {
-        let allCompleted = segments.allSatisfy { $0.status == .completed }
+        // 已并入当前任务一起执行的片段（merged）随宿主任务成功而完成，不算未完成。
+        let allCompleted = segments.allSatisfy { $0.status == .completed || $0.status == .merged }
         let hasNotice = notice?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let computedSucceeded = allCompleted && !hasNotice
         let succeeded = succeededOverride ?? computedSucceeded
@@ -1318,6 +1407,8 @@ final class AppModel: ObservableObject {
                 suffix = "失败：\(segment.detail ?? "未完成")"
             case .cancelled:
                 suffix = segment.detail ?? "已取消"
+            case .merged:
+                suffix = segment.detail ?? "已并入当前指令"
             case .queued, .running, .awaitingApproval:
                 suffix = "未执行"
             }
@@ -1654,13 +1745,23 @@ final class AppModel: ObservableObject {
             syncVoiceSegments()
 
             if voiceCaptureActive {
-                // 仍在聆听：不弹结果卡，留出继续说下一句的机会；聆听结束后再收尾。
+                // 仍在聆听：不切到结果卡，留出继续说下一句的机会；但要把这一步的结果明确展示在语音 HUD 上
+                // （之前只改了没人看的 phaseLine，用户完全不知道执行完了，直到手动关闭聆听才看到卡片）。
                 if hudPhase != .voice { hudPhase = .voice }
+                outcomeTitle = outcome.status.title
+                outcomeDetail = outcome.status.detail
+                outcomeSucceeded = outcome.status.isCompleted
+                outcomeMeta = String(
+                    format: "%.1f 秒 · %d 个动作",
+                    outcome.elapsedMs / 1000.0,
+                    outcome.executedActions
+                )
                 if case .completed = outcome.status {
                     phaseLine = "语音分句已完成，继续聆听…"
                 } else {
                     phaseLine = "语音分句未完成，继续聆听…"
                 }
+                playVoiceRunCue(succeeded: outcome.status.isCompleted)
                 startNextVoiceSegmentIfIdle()
                 return
             }
@@ -1689,6 +1790,13 @@ final class AppModel: ObservableObject {
         if outcome.status.isCompleted {
             scheduleAutoDismiss()
         }
+    }
+
+    /// 语音任务在执行中完成/失败时给一个声音提示：此时 HUD 仍停在顶部聆听条，用户注意力在目标应用里，
+    /// 没有声音提示很难知道已经执行完了。
+    private func playVoiceRunCue(succeeded: Bool) {
+        let name = succeeded ? "Glass" : "Basso"
+        NSSound(named: NSSound.Name(name))?.play()
     }
 
     private func scheduleAutoDismiss() {
