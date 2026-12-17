@@ -59,7 +59,7 @@ public enum AccessibilityElementCollector {
     private static let maxTextInputs = 6
     private static let maxWebClickables = 16
     private static let maxRepeatedLabelCount = 2
-    /// 默认交给模型的控件清单预算（与 OpenSky 的 48 项上限对齐，覆盖计算器等按键密集窗口）。
+    /// 默认交给模型的控件清单预算（覆盖计算器等按键密集窗口）。
     public static let defaultMaxElements = 48
     private static let maxLabelCharacters = 24
     private static let secureSubrole = "AXSecureTextField"

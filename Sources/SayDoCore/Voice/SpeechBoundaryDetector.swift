@@ -2,7 +2,6 @@ import Foundation
 
 /// 基于麦克风 PCM 能量的语音活动 / 静音边界检测。
 ///
-/// 参考 OpenSkydive（https://github.com/nafisfaysal/OpenSkydive，`SpeechBoundary.swift`）的思路：
 /// 分句边界以「音频里确实安静了」为准，而不是以「识别结果多久没更新」为准。
 /// 识别结果可能滞后、停顿或长时间没有新的 partial，但麦克风能量能如实反映用户是否还在说话。
 ///

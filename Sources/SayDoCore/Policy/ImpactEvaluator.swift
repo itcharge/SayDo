@@ -45,7 +45,7 @@ public struct PolicyContext: Sendable, Equatable {
 }
 
 /// 本地影响评估：不依赖模型自评，从控件文字、应用类别和键位语义判断动作后果。
-/// 思路参考 OpenSky `controls/cost.js`，词表按 SayDo 的中文优先场景裁剪。
+/// 词表按 SayDo 的中文优先场景维护。
 public struct ImpactEvaluator: Sendable {
     public struct Match: Sendable, Equatable {
         public let kind: ImpactKind

@@ -7,7 +7,7 @@ public struct VoiceTuning: Sendable, Equatable {
     /// 同一分句候选需连续出现的 partial 条数。
     public var stablePartialCount: Int
     /// 说话过程中，麦克风连续安静多久（毫秒）就把当前已说内容作为一句提交。
-    /// 参考 OpenSkydive：停顿以麦克风 PCM 能量为准，不看识别结果是否停滞。
+    /// 停顿以麦克风 PCM 能量为准，不看识别结果是否停滞。
     public var silenceBoundaryMs: Int
     /// 停顿提交前要求识别文本至少这么久（毫秒）没有变化，避免把识别滞后的半句提前提交。
     public var textStableMs: Int

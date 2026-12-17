@@ -19,7 +19,7 @@ public struct VoiceInteractionState: Sendable {
     private var committedSegments: [String] = []
     private var candidate: BoundaryCandidate?
     private var prefixConflict = false
-    /// 基于麦克风 PCM 能量的语音/静音边界检测（参考 OpenSkydive 的 SpeechBoundary）。
+    /// 基于麦克风 PCM 能量的语音/静音边界检测。
     private var boundary = SpeechBoundaryDetector()
     /// 最近一次识别文本发生变化的时间（毫秒），用于停顿提交前确认文本已稳定。
     private var lastTranscriptChangeAtMs: Int = 0
@@ -172,7 +172,7 @@ public struct VoiceInteractionState: Sendable {
 
     /// 送入一帧麦克风原始 RMS（约 25Hz），用于「说话停顿」断句。
     ///
-    /// 参考 OpenSkydive（`SpeechBoundary.swift` / `Voice.swift`）：分句边界以音频里确实安静了为准，
+    /// 分句边界以音频里确实安静了为准，
     /// 而不是识别结果多久没更新。识别结果可能滞后或长时间没有新 partial，
     /// 只要麦克风能量确认用户停下来了、且识别文本已稳定，就把当前这一句提交给模型，
     /// 不用等结束聆听。

@@ -1,6 +1,6 @@
 # SayDo 改进待办清单
 
-> 依据：`docs/freefall-implementation-analysis.md`、`docs/opensky-implementation-analysis.md` 与 2026-12-17 的现状诊断。  
+> 依据：2026-12-17 的现状诊断。  
 > 原则：一次只做一件；每件先写「能复现问题」的失败测试，再实现，再跑全量测试并记录前后对比。  
 > 基线：`swift test --disable-sandbox` → 218 tests / 19 suites 全部通过（0.47s）。
 
@@ -139,7 +139,7 @@
   - 实现后：语音相关 50 tests 全部通过；全量 `swift test --disable-sandbox` → **274 tests / 30 suites 全部通过**（首次运行 `needUserWaitsForScreenChangeThenResumes` 偶发失败一次，单独重复 3 次均通过，与本次改动无关）。
 - 说明：会话上下文（`VoiceSessionQueue` 的 `cumulativeInstruction` / `priorContext` / 执行中转向）此前已实现，本轮未改；`silenceBoundaryMs` 默认仍为 520ms。
 - 真机复测（2026-12-17 23:23，重新打包后的 `dist/SayDo.app`）：连续说了 5 句，日志全部出现 `silence boundary flush quiet=525–557ms`，讯飞 `phrase final` 在 flush 后 143–230ms 返回，`segment committed` 紧随其后并立即启动分句 run。例如：最后一句语音帧约 23:23:45.59 → 停顿判定 46.141（quiet=555ms）→ 讯飞最终结果 46.285 → 分句提交 46.290 → run 启动 46.307，**说完到提交约 0.7s**（此前为永不提交、只能取消）。
-- 早转写（本轮补做）：`Sources/SayDoCore/Voice/VoiceModels.swift` 的 `VoiceTuning.silenceBoundaryMs` 默认 520ms → 400ms（参考 OpenSky 云端 360ms 停顿，留 40ms 余量），停顿判定到收句再提前约 120ms；`Tests/SayDoCoreTests/VoiceInteractionStateTests.swift` 同步更新 3 个时间点断言（400ms 阈值下的 flush/commit 时刻）与真实底噪测试（700ms → 520ms 内必须收句），并修正默认值断言。改断言后先红灯（3 个用例 6 处失败），实现后语音相关 43/43 通过；全量 **277 tests / 30 suites**。
+- 早转写（本轮补做）：`Sources/SayDoCore/Voice/VoiceModels.swift` 的 `VoiceTuning.silenceBoundaryMs` 默认 520ms → 400ms（在 360ms 基础上留 40ms 余量），停顿判定到收句再提前约 120ms；`Tests/SayDoCoreTests/VoiceInteractionStateTests.swift` 同步更新 3 个时间点断言（400ms 阈值下的 flush/commit 时刻）与真实底噪测试（700ms → 520ms 内必须收句），并修正默认值断言。改断言后先红灯（3 个用例 6 处失败），实现后语音相关 43/43 通过；全量 **277 tests / 30 suites**。
 - 备注：`LoopEngineTests.needUserWaitsForScreenChangeThenResumes` 在并行跑全量时因 `needUserWaitMs: 500` 偶发调度超时并在 `requests[1]` 越界崩溃，已把该测试等待上限放宽到 3000ms（正常路径仍约 2ms 恢复），连续两次全量运行均全绿。
 - 未做：400ms 阈值对真机「句中停顿被提前切开」的概率尚未实测；若误切增多可回调到 440–460ms。
 

@@ -25,7 +25,7 @@ SayDo 是一个面向 macOS 的原生桌面代理：你用一句中文描述任�
   <img src="docs/assets/command.jpg" alt="SayDo 指令框" width="820">
 </p>
 
-交互灵感来自 OpenAI 在 ChatGPT macOS 版中推出的 **SkyDive**：让 AI 看着屏幕、听懂一句话，直接在桌面上把事情做完。SayDo 是独立实现：原生 Swift、无第三方依赖，模型可以自由更换，所有动作都在本机原生策略校验之后才会发生。当前版本 **v0.1**。
+SayDo 是一个原生 Swift 的 macOS 桌面代理：让 AI 看着屏幕、听懂一句话，直接在桌面上把事情做完。模型可以自由更换，所有动作都在本机原生策略校验之后才会发生。当前版本 **v0.2**。
 
 ## 为什么是 SayDo
 
@@ -238,12 +238,11 @@ docs/assets/           README 截图
 - **复杂任务编排**：支持更长的多步骤任务、跨应用协作与更自然的人工接管流程。
 - **更完善的安全边界**：细化不同风险等级的策略、敏感操作保护与可按场景配置的确认规则。
 
-## 灵感与致谢
+## 声明
 
-- 交互方向受到 OpenAI **SkyDive** 的启发。
-- 语音静音边界检测参考了 [OpenSkydive](https://github.com/nafisfaysal/OpenSkydive)（MIT License）中 `SpeechBoundary.swift` 的思路。
-- 除上述参考思路外，界面、提示词与代码均为本项目独立设计与实现；第三方致谢与许可文本见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- OpenAI、ChatGPT、SkyDive、DeepSeek、科大讯飞等名称与商标归其各自权利人所有，本项目与这些公司或项目无关联、合作或背书关系。
+- 本项目为独立设计与实现，界面、提示词与代码均由本项目维护。
+- DeepSeek、科大讯飞、OpenAI 等名称与商标归其各自权利人所有；本项目仅按其公开接口文档接入可选服务，与上述公司无关联、合作或背书关系。
+- 第三方许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 许可证
 
